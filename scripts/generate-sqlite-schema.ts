@@ -77,6 +77,18 @@ function fixJsonDefaults(ddl: string): string {
     .join("\n");
 }
 
+/**
+ * Prisma schema 无法表达 CHECK 约束，`migrate diff` 生成的 baseline 会丢掉
+ * 配额预留表的枚举校验；升级版 SQLite 由迁移 SQL 保留这两条约束，新库 baseline
+ * 也必须一致，否则新库缺少校验且既有 schema 测试会失败。
+ */
+function enforceQuotaReservationChecks(ddl: string): string {
+  return ddl.replace(
+    /CREATE TABLE "TenantPublishQuotaReservation" \([\s\S]*?\n\);/,
+    (table) => table.replace(/\n\);$/, `,\n    CONSTRAINT "TenantPublishQuotaReservation_periodType_check" CHECK ("periodType" IN ('hourly', 'daily')),\n    CONSTRAINT "TenantPublishQuotaReservation_status_check" CHECK ("status" IN ('reserved', 'consumed', 'released'))\n);`),
+  );
+}
+
 async function main() {
   const pgSchema = readFileSync(pgSchemaPath, "utf8");
   const sqliteSchema = derivePgToSqlite(pgSchema);
@@ -95,13 +107,15 @@ async function main() {
   }
 
   // 2) 生成 baseline DDL（from-empty diff → SQLite 建库脚本），并修正 Json 默认值
-  const prismaBin = join(dbDir, "node_modules/.bin/prisma");
+  const prismaBin = process.env.PRISMA_BIN?.trim()
+    ? resolve(process.env.PRISMA_BIN.trim())
+    : join(repoRoot, "node_modules", ".bin", "prisma");
   const rawDdl = (
     await $`${prismaBin} migrate diff --from-empty --to-schema-datamodel ${sqliteSchemaPath} --script`
       .cwd(dbDir)
       .quiet()
   ).stdout.toString();
-  const fixedDdl = fixJsonDefaults(rawDdl);
+  const fixedDdl = enforceQuotaReservationChecks(fixJsonDefaults(rawDdl));
 
   if (checkOnly) {
     const existing = existsSync(baselineDdlPath) ? readFileSync(baselineDdlPath, "utf8") : "";

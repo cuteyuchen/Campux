@@ -1,8 +1,14 @@
 import type { FastifyBaseLogger } from "fastify";
 import { Prisma } from "@campux/db";
 import { QZoneRecallError, setQZoneEmotionPrivate } from "@campux/integrations";
-import { deleteOfficialQqForumThread, findOfficialQqForumThreadIdByDisplayIds, readOfficialQqForumThreadId } from "../runtime/official-qq";
-import { qzoneCookieDomain } from "./bot-workflows";
+import { deletePersonalQqForumThread, type PersonalQqBotAccount } from "../runtime/personal-qq";
+import {
+  deleteOfficialQqForumThread,
+  findOfficialQqForumThreadIdByDisplayIds,
+  readOfficialQqForumThreadId,
+  type OfficialQqBotAccount,
+} from "../runtime/official-qq";
+import { isQqForumPlatform, qzoneCookieDomain } from "./bot-workflows";
 import { prisma } from "./prisma";
 import { decryptJson } from "./secret-json";
 import { writeAuditLog } from "./audit";
@@ -28,6 +34,20 @@ export class PostRecallNotSupportedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "PostRecallNotSupportedError";
+  }
+}
+
+/**
+ * 没有可撤回的发布记录（无 Bot 模式下稿件是管理员手动发到 QQ 空间的，
+ * 系统里没有 tid 可用来删说说）。
+ *
+ * 这种情况**不能**直接标记为「已撤回」：说说还在空间里，用户会以为已经删掉了。
+ * 必须由管理员手动到 QQ 空间删除，再回到页面确认。
+ */
+export class PostRecallNoRecordError extends Error {
+  constructor(message = "这条稿件没有可撤回的发布记录：内容是管理员手动发到 QQ 空间的，系统无法自动删除") {
+    super(message);
+    this.name = "PostRecallNoRecordError";
   }
 }
 
@@ -96,6 +116,10 @@ export async function executePostRecall({
 
     const attempts = post.publishAttempts.filter((attempt) => attempt.qzoneTid || attempt.externalId);
     if (attempts.length === 0) {
+      // 手动发布、历史导入、或存在缺失外部编号的成功记录时，须在空间删除后人工确认。
+      if (post.manualPublishedAt || post.manualPublishUrl || post.legacyUuid || post.publishAttempts.length > 0) {
+        throw new PostRecallNoRecordError();
+      }
       const updated = await transaction.post.update({
         where: {
           id: post.id,
@@ -140,40 +164,15 @@ export async function executePostRecall({
       const qzoneTid = resolveRecallExternalId(attempt.qzoneTid, attempt.externalId, attempt.verbose);
       const targetName = attempt.publishTarget.displayName;
       try {
-        if (!qzoneTid) {
-          throw new Error("缺少 QZone TID");
-        }
-        if (attempt.publishTarget.botAccount.platform === "official_qq") {
-          let threadId = resolveOfficialQqRecallThreadId(attempt.qzoneTid, attempt.verbose);
-          if (!threadId) {
-            threadId = await findOfficialQqForumThreadIdByDisplayIds(
-              {
-                id: attempt.publishTarget.botAccount.id,
-                officialAppId: attempt.publishTarget.botAccount.officialAppId,
-                officialAppSecret: attempt.publishTarget.botAccount.officialAppSecret,
-              },
-              attempt.publishTarget.botAccount.reviewGroupId ?? "",
-              [post.displayId],
-            );
-          }
-          if (!threadId) {
-            throw new Error("缺少 QQ 频道帖子 ID，无法调用删除帖子 API");
-          }
-          const recall = await deleteOfficialQqForumThread(
-            {
-              id: attempt.publishTarget.botAccount.id,
-              officialAppId: attempt.publishTarget.botAccount.officialAppId,
-              officialAppSecret: attempt.publishTarget.botAccount.officialAppSecret,
-            },
-            attempt.publishTarget.botAccount.reviewGroupId ?? "",
-            threadId,
-          );
+        const bot = attempt.publishTarget.botAccount;
+        if (isQqForumPlatform(bot.platform)) {
+          const { threadId, recall } = await recallForumPost(bot, attempt, post.displayId);
           await transaction.publishAttempt.update({
             where: {
               id: attempt.id,
             },
             data: {
-              qzoneTid,
+              qzoneTid: threadId,
               verbose: toInputJson({
                 previous: attempt.verbose,
                 recall,
@@ -187,19 +186,22 @@ export async function executePostRecall({
               actorId,
               oldStatus: post.status,
               newStatus: "pending_recall",
-              comment: `${targetName} QQ 频道帖子已删除：${qzoneTid}`,
+              comment: `${targetName} QQ 频道帖子已删除：${threadId}`,
             },
           });
           results.push({
             targetId: attempt.publishTargetId,
             targetName,
-            qzoneTid,
+            qzoneTid: threadId,
             ok: true,
             message: "QQ 频道帖子已删除",
           });
           continue;
         }
 
+        if (!qzoneTid) {
+          throw new Error("缺少 QZone TID");
+        }
         const session = attempt.publishTarget.botAccount.sessions[0] ?? null;
         if (!session) {
           throw new Error("这个发布目标还没有 QZone cookies");
@@ -341,12 +343,58 @@ export async function executePostRecall({
   return { post: leased.value.post, results: leased.value.results };
 }
 
-function resolveRecallExternalId(qzoneTid: string | null, externalId: string | null, verbose: Prisma.JsonValue) {
-  return qzoneTid ?? externalId ?? readOfficialQqForumThreadId(verbose);
+async function recallForumPost(
+  bot: OfficialQqBotAccount & PersonalQqBotAccount & { platform: string },
+  attempt: { qzoneTid: string | null; verbose: Prisma.JsonValue },
+  displayId: number,
+) {
+  const channelId = bot.reviewGroupId ?? "";
+  if (bot.platform === "official_qq") {
+    // 旧接口的 externalId 可能是任务编号，删除时必须使用真实帖子 ID。
+    const threadId = attempt.qzoneTid ?? readOfficialQqForumThreadId(attempt.verbose)
+      ?? await findOfficialQqForumThreadIdByDisplayIds(bot, channelId, [displayId]);
+    if (!threadId) throw new Error("缺少 QQ 频道帖子 ID，无法调用删除帖子 API");
+    return { threadId, recall: await deleteOfficialQqForumThread(bot, channelId, threadId) };
+  }
+  const feedId = resolvePersonalQqRecallFeedId(attempt.qzoneTid, attempt.verbose);
+  const createTime = resolvePersonalQqRecallCreateTime(attempt.verbose);
+  if (!feedId) throw new Error("缺少 QQ 频道帖子 ID，无法调用删除帖子 API");
+  if (createTime == null) throw new Error("缺少 QQ 频道帖子 create_time，无法调用删除帖子 API");
+  const recall = await deletePersonalQqForumThread(undefined, bot, {
+    guildId: bot.qqUin.toString(),
+    channelId,
+    feedId,
+    createTime,
+  });
+  return { threadId: feedId, recall };
 }
 
-function resolveOfficialQqRecallThreadId(qzoneTid: string | null, verbose: Prisma.JsonValue) {
-  return qzoneTid ?? readOfficialQqForumThreadId(verbose);
+function resolveRecallExternalId(qzoneTid: string | null, externalId: string | null, verbose: Prisma.JsonValue) {
+  return qzoneTid ?? externalId ?? resolvePersonalQqRecallFeedId(null, verbose);
+}
+
+/** 从（qzoneTid 或 verbose）解析 personal_qq 频道的 feed_id。 */
+function resolvePersonalQqRecallFeedId(qzoneTid: string | null, verbose: Prisma.JsonValue) {
+  if (qzoneTid) return qzoneTid;
+  const parsed = decryptJson(verbose);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const feedId = (parsed as Record<string, unknown>).feedId;
+    if (typeof feedId === "string" && feedId) return feedId;
+    const externalId = (parsed as Record<string, unknown>).externalId;
+    if (typeof externalId === "string" && externalId) return externalId;
+  }
+  return null;
+}
+
+/** 从 verbose 解析 personal_qq 频道的 create_time（删除帖子必填）。 */
+function resolvePersonalQqRecallCreateTime(verbose: Prisma.JsonValue): number | null {
+  const parsed = decryptJson(verbose);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const v = (parsed as Record<string, unknown>).createTime;
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+  }
+  return null;
 }
 
 function toCookieRecord(value: Prisma.JsonValue) {

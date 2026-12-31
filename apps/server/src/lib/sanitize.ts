@@ -1,32 +1,11 @@
 import { URL } from "node:url";
-import { FONT_OPTIONS, isDefaultFont } from "@campux/domain";
+import { marked } from "marked";
+import { FONT_OPTIONS, isDefaultFont, isLegacyPostBgColor, isLegacyPostTextColor } from "@campux/domain";
 export { createAutoBan } from "./ban-management";
-
-// ── 允许的背景色名称 ──────────────────────────────────
-const ALLOWED_BG_COLORS = new Set([
-  "white",
-  "pink",
-  "blue",
-  "green",
-  "yellow",
-  "orange",
-  "purple",
-]);
 
 // ── 允许的字体名称 ────────────────────────────────────
 const ALLOWED_FONTS = new Set<string>([
   ...FONT_OPTIONS.filter((font) => !isDefaultFont(font.value)).map((font) => font.value),
-]);
-
-// ── 允许的文字颜色名称 ────────────────────────────────
-const ALLOWED_TEXT_COLORS = new Set([
-  "black",
-  "dark_red",
-  "dark_blue",
-  "dark_green",
-  "dark_pink",
-  "dark_purple",
-  "dark_orange",
 ]);
 
 // ── 注入检测正则 ──────────────────────────────────────
@@ -39,12 +18,6 @@ const CSS_INJECTION_RE = /url\s*\(|@import|expression\s*\(|javascript\s*:/i;
 
 /** QQ/OneBot CQ 码检测：如 [CQ:at,qq=123]、[CQ:image,file=...] */
 const CQ_CODE_RE = /\[CQ:[a-z]+,/i;
-
-/** Markdown 代码块 */
-const CODE_BLOCK_RE = /```[\s\S]*?```/;
-
-/** Markdown 内联代码 */
-const INLINE_CODE_RE = /`[^`]+`/;
 
 /** javascript: 伪协议链接 */
 const JAVASCRIPT_PROTOCOL_RE = /javascript\s*:/i;
@@ -166,8 +139,6 @@ export type InjectionType =
   | "html_tag"
   | "css_injection"
   | "cq_code"
-  | "code_block"
-  | "inline_code"
   | "javascript_protocol";
 
 export type InjectionResult = {
@@ -176,43 +147,110 @@ export type InjectionResult = {
   reason: string;
 } | { detected: false };
 
+type MarkdownTokenLike = {
+  type?: unknown;
+  raw?: unknown;
+  text?: unknown;
+  href?: unknown;
+  title?: unknown;
+  tokens?: unknown;
+  items?: unknown;
+  header?: unknown;
+  rows?: unknown;
+};
+
+/** 受信任的 HTTP(S)/mailto 自动链接，包括其标签文本，可豁免注入检测。 */
+function isExemptAutolink(token: MarkdownTokenLike): boolean {
+  if (token.type !== "link" || typeof token.raw !== "string" || typeof token.href !== "string") return false;
+  if (!/^(?:https?:\/\/|mailto:)/i.test(token.href)) return false;
+  return /^<(?:https?:\/\/|mailto:)[^\s<>]+>$/i.test(token.raw)
+    || /^<[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+>$/i.test(token.raw)
+    || /^(?:https?:\/\/|mailto:)[^\s<>]+$/i.test(token.raw);
+}
+
+/** 递归收集 Markdown token 中代码区之外的文本与链接目标。 */
+function collectTokenText(value: unknown, parts: string[]): void {
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const token = item as MarkdownTokenLike;
+    if (token.type === "code" || token.type === "codespan") continue;
+    if (token.type === "link") {
+      if (isExemptAutolink(token)) continue;
+      if (typeof token.href === "string") parts.push(token.href);
+      if (typeof token.title === "string") parts.push(token.title);
+      // 保留链接标签的方括号，避免 [CQ:...] 被拆掉括号后逃过 CQ 码检测
+      const labelParts: string[] = [];
+      collectTokenText(token.tokens, labelParts);
+      if (labelParts.length > 0) parts.push(`[${labelParts.join("")}]`);
+      continue;
+    }
+    if (typeof token.href === "string") parts.push(token.href);
+    if (typeof token.title === "string") parts.push(token.title);
+    if (Array.isArray(token.tokens)) {
+      collectTokenText(token.tokens, parts);
+    } else if (typeof token.text === "string") {
+      parts.push(token.text);
+    }
+    if (Array.isArray(token.items)) collectTokenText(token.items, parts);
+    if (Array.isArray(token.header)) collectTokenText(token.header, parts);
+    if (Array.isArray(token.rows)) {
+      for (const row of token.rows) collectTokenText(row, parts);
+    }
+  }
+}
+
+/**
+ * 使用 marked 的词法分析取出代码区之外的可检查文本。
+ * 代码块与内联代码只会作为转义后的文本展示，不参与 HTML、CSS、CQ 码和 JS 协议检测；
+ * 原始 HTML、链接目标等非代码内容仍会被保留并检查。
+ * 直接复用渲染器同款解析器，避免自行扫描 Markdown 边界时与渲染结果不一致。
+ */
+function collectInspectableMarkdownText(text: string): string {
+  const parts: string[] = [];
+  collectTokenText(marked.lexer(text), parts);
+  return parts.join("\n");
+}
+
 /**
  * 检测投稿文本中的各类注入。
  * 任一匹配即返回对应的 InjectionType 与原因描述。
+ * Markdown 代码区与自动链接会先被排除，避免正常 Markdown 内容被误判为注入。
  */
 export function detectTextInjection(text: string): InjectionResult {
-  if (HTML_TAG_RE.test(text)) {
+  const checked = collectInspectableMarkdownText(text);
+  if (HTML_TAG_RE.test(checked)) {
     return { detected: true, type: "html_tag", reason: "投稿内容包含 HTML 标签" };
   }
-  if (CSS_INJECTION_RE.test(text)) {
+  if (CSS_INJECTION_RE.test(checked)) {
     return { detected: true, type: "css_injection", reason: "投稿内容包含 CSS 注入" };
   }
-  if (CQ_CODE_RE.test(text)) {
+  if (CQ_CODE_RE.test(checked)) {
     return { detected: true, type: "cq_code", reason: "投稿内容包含 CQ 码" };
   }
-  if (CODE_BLOCK_RE.test(text)) {
-    return { detected: true, type: "code_block", reason: "投稿内容包含代码块" };
-  }
-  if (INLINE_CODE_RE.test(text)) {
-    return { detected: true, type: "inline_code", reason: "投稿内容包含内联代码" };
-  }
-  if (JAVASCRIPT_PROTOCOL_RE.test(text)) {
+  if (JAVASCRIPT_PROTOCOL_RE.test(checked)) {
     return { detected: true, type: "javascript_protocol", reason: "投稿内容包含 JavaScript 伪协议" };
   }
   return { detected: false };
 }
 
 /**
- * 检测颜色值是否安全（只允许预定义的语义名称）。
+ * 检测颜色值是否安全：只允许旧版语义名称，或调用方传入的租户预设 value 列表。
  */
-export function validateBgColor(value: string | null | undefined): boolean {
+export function validateBgColor(
+  value: string | null | undefined,
+  allowedPresetValues: readonly string[] = [],
+): boolean {
   if (!value) return true;
-  return ALLOWED_BG_COLORS.has(value);
+  return isLegacyPostBgColor(value) || allowedPresetValues.includes(value);
 }
 
-export function validateTextColor(value: string | null | undefined): boolean {
+export function validateTextColor(
+  value: string | null | undefined,
+  allowedPresetValues: readonly string[] = [],
+): boolean {
   if (!value) return true;
-  return ALLOWED_TEXT_COLORS.has(value);
+  return isLegacyPostTextColor(value) || allowedPresetValues.includes(value);
 }
 
 export function validateFont(value: string | null | undefined): boolean {
@@ -284,47 +322,15 @@ export function validateRemoteGifUrls(urls: string[]): { valid: true } | { valid
 }
 
 /**
- * 检测投稿的所有字段是否存在注入风险。
- * 返回第一个检测到的注入结果。
+ * 检测投稿正文是否存在注入风险。
+ * 颜色/字体等样式字段由 validateBgColor / validateTextColor / validateFont 在投稿路由按
+ * 本墙预设白名单单独校验（非法返回 400），这里只检测正文，避免将来调用方再次把预设值当注入封号。
  */
 export function detectPostInjection(fields: {
   text: string;
-  bgColor?: string | null;
-  textColor?: string | null;
-  font?: string | null;
 }): InjectionResult {
   // 检查文本注入
-  const textResult = detectTextInjection(fields.text);
-  if (textResult.detected) return textResult;
-
-  // 检查背景色注入
-  if (fields.bgColor && !validateBgColor(fields.bgColor)) {
-    return {
-      detected: true,
-      type: "css_injection",
-      reason: `不允许的背景色：${fields.bgColor}`,
-    };
-  }
-
-  // 检查文字颜色注入
-  if (fields.textColor && !validateTextColor(fields.textColor)) {
-    return {
-      detected: true,
-      type: "css_injection",
-      reason: `不允许的文字颜色：${fields.textColor}`,
-    };
-  }
-
-  // 检查字体注入
-  if (fields.font && !validateFont(fields.font)) {
-    return {
-      detected: true,
-      type: "css_injection",
-      reason: `不允许的字体：${fields.font}`,
-    };
-  }
-
-  return { detected: false };
+  return detectTextInjection(fields.text);
 }
 
 /**
@@ -344,23 +350,39 @@ export function sanitizeTextForDisplay(text: string): string {
 /**
  * 对文本进行安全清理，用于存储（去除注入内容但保留正文）。
  * - 移除 HTML 标签
- * - 移除代码块
- * - 移除内联代码（保留代码文字）
+ * - 保留 Markdown 代码块与内联代码（渲染层负责转义）
  * - 转义 CQ 码
  * - 移除 javascript: 伪协议
+ * 所有替换只在 Markdown 代码区之外进行，避免破坏代码示例。
  */
 export function sanitizeTextForStorage(text: string): string {
-  return text
-    // 移除 HTML 标签
-    .replace(/<[a-z][\s\S]*?>/gi, "")
-    // 移除代码块
-    .replace(/```[\s\S]*?```/g, "")
-    // 移除内联代码标记（保留文字内容）
-    .replace(/`([^`]+)`/g, "$1")
+  const codeRaws: string[] = [];
+  marked.walkTokens(marked.lexer(text), (token) => {
+    if ((token.type === "code" || token.type === "codespan") && typeof token.raw === "string") {
+      codeRaws.push(token.raw);
+    }
+  });
+
+  const transform = (segment: string) => segment
+    // 移除 HTML 标签（同时处理闭标签）
+    .replace(/<\/?[a-z][^>]*>/gi, "")
     // 转义 CQ 码
     .replace(/\[CQ:/gi, "&#91;CQ:")
     // 移除 javascript: 伪协议
     .replace(/javascript\s*:/gi, "");
+
+  // marked 的词法 token 按文档顺序给出 raw，且 raw 是输入文本中的连续切片；
+  // 这里按顺序定位代码区，只对代码区之外的片段做清理。
+  let result = "";
+  let cursor = 0;
+  for (const raw of codeRaws) {
+    if (!raw) continue;
+    const index = text.indexOf(raw, cursor);
+    if (index < 0) continue;
+    result += transform(text.slice(cursor, index)) + raw;
+    cursor = index + raw.length;
+  }
+  return result + transform(text.slice(cursor));
 }
 
 /**

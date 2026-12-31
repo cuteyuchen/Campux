@@ -34,7 +34,7 @@ import {
   WifiOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { normalizeImageMaxSizeDraft } from "@/lib/image-upload-policy";
 import { roleLabels, statusLabels } from "@/lib/app-model";
 import {
@@ -50,13 +50,17 @@ import {
 } from "../ops/membership-removal-confirmation";
 import { readListPreferences, writeListPreferences } from "@/lib/list-preferences";
 import { hasAnyQueryParam, readQueryInt, readQueryParam, writeQueryParams } from "@/lib/url-query";
-import type { AdminBanCandidate, AdminBanRecord, AdminBotAccount, AdminBotEvent, AdminMember, AdminMemberDetail, AdminTab, AiRules, OAuthClientItem, OAuthClientSecretResponse, OAuthClientSettingsResponse, OAuthServerSettings, Pagination, PublishAttemptItem, PublishTargetItem, PublishTextTemplate, TenantAiSettings, TenantMetadata, TenantRole } from "@/types/app";
+import type { AdminBanCandidate, AdminBanRecord, AdminBotAccount, AdminBotEvent, AdminMember, AdminMemberDetail, AdminTab, AiProviderEndpoint, AiRules, LlmModelOption, OAuthClientItem, OAuthClientSecretResponse, OAuthClientSettingsResponse, OAuthServerSettings, Pagination, PrivatePostKeywordGroup, PublishAttemptItem, PublishTargetItem, PublishTextTemplate, TenantAiSettings, TenantMetadata, TenantRole } from "@/types/app";
 import { EmptyCard, LoadingBlock, PaginationControls } from "@/components/app/utility";
+import { PluginConfigPage } from "./PluginConfigPage";
 import { PluginsPanel } from "./PluginPanel";
+import { PlatformFeedbackBanner } from "./PlatformFeedbackBanner";
+import { capAiReviewGraph, graphLabel, graphNodePosition, type AiReviewGraph } from "./ai-review-graph";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { RegistrationSettingsPanel } from "./RegistrationSettingsPanel";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -71,22 +75,25 @@ type TenantSettingsForm = {
   banner: string;
   logoUrl: string;
   pendingPostLimit: number;
+  publishRateLimitHourly: number;
+  publishRateLimitDaily: number;
   postRulesText: string;
   services: ServiceEntryDraft[];
   imageCompressionEnabled: boolean;
   imageCompressionQuality: number;
   imageCompressionMaxDimension: number;
   imageMaxSizeMb: number;
-  botStylishMessagesEnabled: boolean;
   publishMode: "single" | "accumulate";
   publishAccumulateMinImages: number;
   publishAccumulateMaxImages: number;
   publishAccumulateStaleMinutes: number;
   publishLlmSummaryEnabled: boolean;
-  enableColorSelection: boolean;
-  enableMarkdownRender: boolean;
-  enableFontSelection: boolean;
-  enableAnonymousAvatarSelection: boolean;
+  followedPostCommentNotifyEnabled: boolean;
+  // manual = 无 Bot 模式：审核通过的稿件进待发布列表，不再自动入队。
+  operateMode: "bot" | "manual";
+  // 无 Bot 模式手动发说说用的文案模板与渲染图角落墙号 QQ。
+  manualPublishTemplate: { customText: string; suffixText: string; includePostId: boolean; includeAuthorQq: boolean };
+  manualWallQq: string;
 };
 
 type BanForm = {
@@ -125,25 +132,39 @@ const memberSortLabels: Record<MemberSort, string> = {
 };
 
 type BotForm = {
-  platform: "onebot" | "official_qq";
+  platform: AdminBotAccount["platform"];
   qqUin: string;
   appId: string;
   appSecret: string;
   displayName: string;
   reviewGroupId: string;
+  /** 私聊消息转发群号；留空表示不转发（新建时服务端回落到审核群号）。 */
+  privateForwardGroupId: string;
   guildId: string;
   channelId: string;
   createPublishTarget: boolean;
 };
 
-type OfficialQqGuildOption = { id: string; name: string; icon: string | null };
-type OfficialQqChannelOption = { id: string; guildId: string; name: string; type: number | null; parentId: string | null };
+type BotConfigPatch = Partial<Pick<AdminBotAccount,
+  | "displayName" | "enabled" | "reviewGroupId" | "privateForwardGroupId"
+  | "officialAppId" | "officialAppSecret" | "personalQqToken"
+  | "reviewNotificationEnabled" | "reviewQueueAutoReminderEnabled" | "reviewQueueReminderAtAll"
+  | "reviewQueueReminderThresholdHours" | "autoFriendRequestApprovalEnabled"
+  | "userMessageReply" | "userMessageReplyCooldownSeconds" | "reviewGroupMessageReply"
+>> & { guildId?: string };
 
-const officialQqForumChannelType = 10007;
-
-function officialQqForumChannels(channels: OfficialQqChannelOption[]) {
-  return channels.filter((channel) => channel.type === officialQqForumChannelType);
+function isQqForumPlatform(platform: string) {
+  return platform === "personal_qq" || platform === "official_qq";
 }
+
+function forumCredentials(form: BotForm) {
+  return form.platform === "official_qq"
+    ? { appId: form.appId.trim(), appSecret: form.appSecret.trim() }
+    : { personalQqToken: form.appSecret.trim() };
+}
+
+type QqGuildOption = { id: string; name: string; icon: string | null };
+type QqChannelOption = { id: string; guildId: string; name: string };
 
 type PublishTargetForm = {
   botAccountId: string;
@@ -169,23 +190,60 @@ type OAuthClientSecretModal = {
   clientSecret: string;
 };
 
-type AiSettingsForm = {
-  enabled: boolean;
-  mode: "local" | "llm";
+/** 一个服务商通道的表单态：备用模型写成一行一个，提交时再切成数组。 */
+type AiProviderForm = {
+  id: string;
+  label: string;
   provider: string;
   baseUrl: string;
   model: string;
-  apiKey: string;
-  clearApiKey: boolean;
+  fallbackModels: string[];
+  /** 空数组表示该通道使用全部密钥 */
+  keyIds: string[];
+};
+
+/** 密钥表单态：value 留空表示沿用已保存的密钥。 */
+type AiKeyForm = {
+  id: string;
+  label: string;
+  value: string;
+  masked: string;
+};
+
+type AiSettingsForm = {
+  enabled: boolean;
+  mode: "local" | "llm";
   temperature: number;
   timeoutSeconds: number;
+  providers: AiProviderForm[];
+  apiKeys: AiKeyForm[];
   privatePostAiEnabled: boolean;
+  aiReviewRules: { blockedPatterns: string[]; allowedCategories: string[]; tone: string; strictPrivacy: boolean; ruleBasedReview: boolean };
+  aiReviewMode: "off" | "shadow" | "assist" | "auto";
+  aiReviewFeedbackEnabled: boolean;
+  aiReviewConcurrency: number;
+  autoModeration: { enabled: boolean; globalKillSwitch: boolean; autoApproveEnabled: boolean; autoRejectEnabled: boolean; minimumConfidence: number; autoApproveMinimumConfidence: number; autoRejectMinimumConfidence: number; delaySeconds: number };
   postTaggingEnabled: boolean;
   postTagMaintenanceEnabled: boolean;
   privatePostAggregateDelaySeconds: number;
   postTriggerKeywordsText: string;
+  privatePostKeywordsText: Record<PrivatePostKeywordGroup, string>;
   privatePostPrompt: string;
 };
+
+/**
+ * 对话投稿关键词分组：顺序即成表单顺序。
+ * 与 apps/server/src/lib/private-posting.ts 的 DEFAULT_PRIVATE_POST_KEYWORDS 一一对应。
+ */
+const PRIVATE_POST_KEYWORD_FIELDS: { key: PrivatePostKeywordGroup; label: string; placeholder: string }[] = [
+  { key: "start", label: "开始投稿", placeholder: "投稿，墙墙，表白" },
+  { key: "anonymous", label: "选择匿名", placeholder: "匿名，匿" },
+  { key: "realname", label: "选择实名", placeholder: "实名，不匿名" },
+  { key: "cancel", label: "取消投稿", placeholder: "取消，算了" },
+  { key: "finish", label: "结束并提交", placeholder: "结束，完成" },
+  { key: "undo", label: "撤回上一条", placeholder: "撤回" },
+  { key: "confirm", label: "确认发布", placeholder: "确认，发，发布" },
+];
 
 type LlmTestResult = {
   ok: boolean;
@@ -240,7 +298,7 @@ const managementTabsTriggerClassName = "product-tabs-trigger after:hidden";
 
 function readMemberRoleQuery(): "all" | TenantRole {
   const role = readQueryParam("role");
-  return role === "submitter" || role === "reviewer" || role === "admin" ? role : "all";
+  return role === "submitter" || role === "broadcaster" || role === "reviewer" || role === "admin" ? role : "all";
 }
 
 function readMemberSortQuery(): MemberSort {
@@ -272,7 +330,7 @@ function banListPreferencesKey(tenantId: string) {
 }
 
 function isTenantRoleFilter(value: unknown): value is "all" | TenantRole {
-  return value === "all" || value === "submitter" || value === "reviewer" || value === "admin";
+  return value === "all" || value === "submitter" || value === "broadcaster" || value === "reviewer" || value === "admin";
 }
 
 function isMemberListPreferences(value: unknown): value is MemberListPreferences {
@@ -347,10 +405,10 @@ export function AdminPage({
   const [aiForm, setAiForm] = useState<AiSettingsForm | null>(null);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<LlmTestResult | null>(null);
+  const [aiModelOptions, setAiModelOptions] = useState<Record<string, LlmModelOption[]>>({});
+  const [aiFetchingModels, setAiFetchingModels] = useState<string | null>(null);
   const [oauthSettings, setOAuthSettings] = useState<OAuthServerSettings>(() => defaultOAuthSettings);
   const [oauthClients, setOAuthClients] = useState<OAuthClientItem[]>([]);
-  const [aiSectionOpen, setAiSectionOpen] = useState(false);
-  const [oauthSectionOpen, setOAuthSectionOpen] = useState(false);
   const [members, setMembers] = useState<AdminMember[]>([]);
   const [bots, setBots] = useState<AdminBotAccount[]>([]);
   const [botEvents, setBotEvents] = useState<AdminBotEvent[]>([]);
@@ -390,6 +448,27 @@ export function AdminPage({
   }));
   const [busy, setBusy] = useState(false);
   const [adminLoading, setAdminLoading] = useState(false);
+  const [aiReviewEntities, setAiReviewEntities] = useState<Array<{ id: string; type: string; name: string; aliases: string[]; sensitivity: string }>>([]);
+  const [aiEntityQuery, setAiEntityQuery] = useState("");
+  const [aiEntitySearch, setAiEntitySearch] = useState("");
+  const [aiEntityPage, setAiEntityPage] = useState(1);
+  const [aiEntityTotal, setAiEntityTotal] = useState(0);
+  const [aiEntityScanTruncated, setAiEntityScanTruncated] = useState(false);
+  const [aiEntityReload, setAiEntityReload] = useState(0);
+  const aiEntityPageSize = 100;
+  const [aiReviewMetrics, setAiReviewMetrics] = useState<{ total: number; byStatus: Record<string, number>; feedback: Record<string, number> } | null>(null);
+  const [aiEntityForm, setAiEntityForm] = useState({ type: "location", name: "", aliases: "", sensitivity: "normal" });
+  const [aiReviewLoading, setAiReviewLoading] = useState(false);
+  const [aiGraph, setAiGraph] = useState<AiReviewGraph>({ nodes: [], edges: [] });
+  const [aiPendingRelations, setAiPendingRelations] = useState<AiReviewGraph["edges"]>([]);
+  const [aiPendingPage, setAiPendingPage] = useState(1);
+  const [aiPendingTotal, setAiPendingTotal] = useState(0);
+  const [aiPendingLoading, setAiPendingLoading] = useState(false);
+  const [aiPendingReload, setAiPendingReload] = useState(0);
+  const aiPendingPageSize = 20;
+  const [aiGraphLoading, setAiGraphLoading] = useState(false);
+  const [aiGraphBusy, setAiGraphBusy] = useState(false);
+  const [aiGraphSources, setAiGraphSources] = useState<Record<string, string>>({});
   const [memberDetail, setMemberDetail] = useState<AdminMemberDetail | null>(null);
   const [memberDetailOpen, setMemberDetailOpen] = useState(false);
   const [memberDetailLoading, setMemberDetailLoading] = useState(false);
@@ -398,7 +477,56 @@ export function AdminPage({
     const nextForm = toForm(selectedTenant, metadata);
     setForm(nextForm);
     setImageMaxSizeDraft(String(nextForm.imageMaxSizeMb));
-  }, [selectedTenant.id, selectedTenant.slug, selectedTenant.name, selectedTenant.themeColor, metadata.brand, metadata.banner, metadata.logoUrl, metadata.pendingPostLimit, metadata.postRules, metadata.services, metadata.imageCompression.enabled, metadata.imageCompression.quality, metadata.imageCompression.maxDimension, metadata.imageMaxSizeMb, metadata.publishMode, metadata.publishAccumulate.minImages, metadata.publishAccumulate.maxImages, metadata.publishAccumulate.staleMinutes, metadata.publishLlmSummaryEnabled, metadata.enableAnonymousAvatarSelection]);
+  }, [selectedTenant.id, selectedTenant.slug, selectedTenant.name, selectedTenant.themeColor, metadata.brand, metadata.banner, metadata.logoUrl, metadata.pendingPostLimit, metadata.publishRateLimits.hourly, metadata.publishRateLimits.daily, metadata.postRules, metadata.services, metadata.imageCompression.enabled, metadata.imageCompression.quality, metadata.imageCompression.maxDimension, metadata.imageMaxSizeMb, metadata.publishMode, metadata.publishAccumulate.minImages, metadata.publishAccumulate.maxImages, metadata.publishAccumulate.staleMinutes, metadata.publishLlmSummaryEnabled, metadata.followedPostCommentNotifyEnabled, metadata.operateMode, metadata.manualPublishTemplate, metadata.manualWallQq]);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      setAiEntitySearch(aiEntityQuery);
+      setAiEntityPage(1);
+    }, 300);
+    return () => window.clearTimeout(timeout);
+  }, [aiEntityQuery]);
+
+  useEffect(() => {
+    if (activeTab !== "metadata") return;
+    let cancelled = false;
+    setAiReviewLoading(true);
+    api<{ entities: typeof aiReviewEntities; page: number; pageSize: number; total: number; scanTruncated: boolean }>(`/api/admin/ai-review/entities?page=${aiEntityPage}&pageSize=${aiEntityPageSize}&q=${encodeURIComponent(aiEntitySearch)}`)
+      .then((entities) => { if (!cancelled) { setAiReviewEntities(entities.entities); setAiEntityTotal(entities.total); setAiEntityScanTruncated(entities.scanTruncated); } })
+      .catch((caught) => { if (!cancelled) toast.error(caught instanceof Error ? caught.message : "无法读取 AI 审核数据"); })
+      .finally(() => { if (!cancelled) setAiReviewLoading(false); });
+    return () => { cancelled = true; };
+  }, [activeTab, selectedTenant.id, aiEntityPage, aiEntitySearch, aiEntityReload]);
+
+  useEffect(() => {
+    if (activeTab !== "metadata") return;
+    let cancelled = false;
+    setAiPendingLoading(true);
+    api<{ relations: AiReviewGraph["edges"]; page: number; pageSize: number; total: number }>(`/api/admin/ai-review/graph/pending?page=${aiPendingPage}&pageSize=${aiPendingPageSize}`)
+      .then((data) => {
+        if (!cancelled) {
+          const lastPage = Math.max(1, Math.ceil(data.total / aiPendingPageSize));
+          if (aiPendingPage > lastPage) {
+            setAiPendingPage(lastPage);
+            return;
+          }
+          setAiPendingRelations(data.relations);
+          setAiPendingTotal(data.total);
+        }
+      })
+      .catch((caught) => { if (!cancelled) toast.error(caught instanceof Error ? caught.message : "待审核关系读取失败"); })
+      .finally(() => { if (!cancelled) setAiPendingLoading(false); });
+    return () => { cancelled = true; };
+  }, [activeTab, selectedTenant.id, aiPendingPage, aiPendingPageSize, aiPendingReload]);
+
+  useEffect(() => {
+    if (activeTab !== "metadata") return;
+    let cancelled = false;
+    Promise.all([api<NonNullable<typeof aiReviewMetrics>>("/api/admin/ai-review/metrics"), api<AiReviewGraph>("/api/admin/ai-review/graph")])
+      .then(([metrics, graph]) => { if (!cancelled) { setAiReviewMetrics(metrics); setAiGraph(capAiReviewGraph(graph)); } })
+      .catch((caught) => { if (!cancelled) toast.error(caught instanceof Error ? caught.message : "无法读取 AI 审核数据"); });
+    return () => { cancelled = true; };
+  }, [activeTab, selectedTenant.id]);
 
   useEffect(() => {
     setBlockedWordsText("");
@@ -660,8 +788,13 @@ export function AdminPage({
   }
 
   async function saveSettings() {
+    if (form.publishRateLimitHourly > 0 && form.publishRateLimitDaily > 0 && form.publishRateLimitHourly * 12 > form.publishRateLimitDaily) {
+      toast.error("每小时上限 × 12 不能超过每日上限");
+      return;
+    }
     const imageMaxSizeMb = normalizeImageMaxSizeDraft(imageMaxSizeDraft, form.imageMaxSizeMb);
     setImageMaxSizeDraft(String(imageMaxSizeMb));
+    const operateModeChanged = (metadata.operateMode ?? "bot") !== form.operateMode;
     setBusy(true);
     try {
       await api("/api/admin/tenant/metadata", {
@@ -673,6 +806,8 @@ export function AdminPage({
           banner: form.banner,
           logoUrl: form.logoUrl.trim(),
           pendingPostLimit: form.pendingPostLimit,
+          publishRateLimitHourly: form.publishRateLimitHourly,
+          publishRateLimitDaily: form.publishRateLimitDaily,
           postRules: form.postRulesText.split(/\r?\n/).map((rule) => rule.trim()).filter(Boolean),
           blockedWords: blockedWordsText.split(/\r?\n/).map((word) => word.trim()).filter(Boolean),
           ocrBlockedWordsEnabled,
@@ -681,26 +816,174 @@ export function AdminPage({
           imageCompressionQuality: form.imageCompressionQuality,
           imageCompressionMaxDimension: form.imageCompressionMaxDimension,
           imageMaxSizeMb,
-          botStylishMessagesEnabled: form.botStylishMessagesEnabled,
-          botPrivatePostStylishEnabled: form.botStylishMessagesEnabled,
           publishMode: form.publishMode,
           publishAccumulateMinImages: form.publishAccumulateMinImages,
           publishAccumulateMaxImages: form.publishAccumulateMaxImages,
           publishAccumulateStaleMinutes: form.publishAccumulateStaleMinutes,
           publishLlmSummaryEnabled: form.publishLlmSummaryEnabled,
-          enableColorSelection: form.enableColorSelection,
-          enableMarkdownRender: form.enableMarkdownRender,
-          enableFontSelection: form.enableFontSelection,
-          enableAnonymousAvatarSelection: form.enableAnonymousAvatarSelection,
+          followedPostCommentNotifyEnabled: form.followedPostCommentNotifyEnabled,
+          operateMode: operateModeChanged ? form.operateMode : undefined,
+          manualPublishTemplate: form.manualPublishTemplate,
+          manualWallQq: form.manualWallQq,
         }),
       });
       await onSaved();
       toast.success("墙面设置已保存。");
+      // 切模式后立刻把待发布/在途发布的状态拉一次，提示「滞留」或「仍在自动发」。
+      if (operateModeChanged) {
+        notifyAccountMergePrompt();
+        await reportOperateModeSideEffects(form.operateMode);
+      }
     } catch (caught) {
-      toast.error(caught instanceof Error ? caught.message : "保存失败");
+      // 进站通道未开时服务端返回 409 + NO_USER_INGRESS：引导运营者开启插件后切换，或确认照常切换。
+      if (caught instanceof ApiError && caught.code === "NO_USER_INGRESS") {
+        await confirmOperateModeWithoutIngress();
+      } else {
+        toast.error(caught instanceof Error ? caught.message : "保存失败");
+      }
     } finally {
       setBusy(false);
     }
+  }
+
+  /**
+   * 没有开启游客投稿时，切换 manual 需要运营者明确选择：
+   * 开启游客投稿后切换（推荐），或明知没有进站通道仍要切换。
+   * 之前用 window.confirm 只能「继续/取消」，运营者要么手改插件配置再回来，
+   * 要么带着「没人能注册」的坑上线；这里把「开启插件」做成一键动作。
+   */
+  async function confirmOperateModeWithoutIngress(): Promise<"enableAndSwitch" | "switchAnyway" | null> {
+    const choice = window.prompt(
+      "这个校园墙还没有开启「游客投稿」，这是无 Bot 模式下新同学自助注册的唯一通道。\n"
+      + "不开启时普通同学将无法注册进入本墙，管理员也无法代为创建账号。\n\n"
+      + "输入 1：开启「游客投稿」并切换到无 Bot 模式（推荐）\n"
+      + "输入 2：不开插件，仍切换到无 Bot 模式\n"
+      + "输入其他内容或留空：取消切换",
+      "1",
+    );
+    const normalized = (choice ?? "").trim();
+    if (normalized === "1") {
+      setBusy(true);
+      try {
+        // 重试必须带上完整表单：只发 operateMode 会把本次其它改动（名称、模板、墙号 QQ…）丢掉。
+        await api("/api/admin/tenant/metadata", {
+          method: "PATCH",
+          body: JSON.stringify({
+            tenantName: form.tenantName,
+            themeColor: form.themeColor,
+            brand: form.brand,
+            banner: form.banner,
+            logoUrl: form.logoUrl.trim(),
+            pendingPostLimit: form.pendingPostLimit,
+            publishRateLimitHourly: form.publishRateLimitHourly,
+            publishRateLimitDaily: form.publishRateLimitDaily,
+            postRules: form.postRulesText.split(/\r?\n/).map((rule) => rule.trim()).filter(Boolean),
+            services: prepareServiceEntriesForSave(form.services),
+            imageCompressionEnabled: form.imageCompressionEnabled,
+            imageCompressionQuality: form.imageCompressionQuality,
+            imageCompressionMaxDimension: form.imageCompressionMaxDimension,
+            imageMaxSizeMb: normalizeImageMaxSizeDraft(imageMaxSizeDraft, form.imageMaxSizeMb),
+            publishMode: form.publishMode,
+            publishAccumulateMinImages: form.publishAccumulateMinImages,
+            publishAccumulateMaxImages: form.publishAccumulateMaxImages,
+            publishAccumulateStaleMinutes: form.publishAccumulateStaleMinutes,
+            publishLlmSummaryEnabled: form.publishLlmSummaryEnabled,
+            followedPostCommentNotifyEnabled: form.followedPostCommentNotifyEnabled,
+            manualPublishTemplate: form.manualPublishTemplate,
+            manualWallQq: form.manualWallQq,
+            operateMode: "manual",
+            enableGuestSubmissionOnManual: true,
+          }),
+        });
+        await onSaved();
+        toast.success("已开启「游客投稿」并切换到无 Bot 模式。");
+        notifyAccountMergePrompt();
+        await reportOperateModeSideEffects("manual");
+        return "enableAndSwitch";
+      } catch (caught) {
+        toast.error(caught instanceof Error ? caught.message : "切换运营模式失败");
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    }
+    if (normalized === "2") {
+      setBusy(true);
+      try {
+        // 重试必须带上完整表单：只发 operateMode 会把本次其它改动（名称、模板、墙号 QQ…）丢掉。
+        await api("/api/admin/tenant/metadata", {
+          method: "PATCH",
+          body: JSON.stringify({
+            tenantName: form.tenantName,
+            themeColor: form.themeColor,
+            brand: form.brand,
+            banner: form.banner,
+            logoUrl: form.logoUrl.trim(),
+            pendingPostLimit: form.pendingPostLimit,
+            publishRateLimitHourly: form.publishRateLimitHourly,
+            publishRateLimitDaily: form.publishRateLimitDaily,
+            postRules: form.postRulesText.split(/\r?\n/).map((rule) => rule.trim()).filter(Boolean),
+            services: prepareServiceEntriesForSave(form.services),
+            imageCompressionEnabled: form.imageCompressionEnabled,
+            imageCompressionQuality: form.imageCompressionQuality,
+            imageCompressionMaxDimension: form.imageCompressionMaxDimension,
+            imageMaxSizeMb: normalizeImageMaxSizeDraft(imageMaxSizeDraft, form.imageMaxSizeMb),
+            publishMode: form.publishMode,
+            publishAccumulateMinImages: form.publishAccumulateMinImages,
+            publishAccumulateMaxImages: form.publishAccumulateMaxImages,
+            publishAccumulateStaleMinutes: form.publishAccumulateStaleMinutes,
+            publishLlmSummaryEnabled: form.publishLlmSummaryEnabled,
+            followedPostCommentNotifyEnabled: form.followedPostCommentNotifyEnabled,
+            manualPublishTemplate: form.manualPublishTemplate,
+            manualWallQq: form.manualWallQq,
+            operateMode: "manual",
+            confirmNoIngress: true,
+          }),
+        });
+        await onSaved();
+        toast.success("已切换到无 Bot 模式（未开启进站通道，请尽快到「插件配置」补齐游客投稿）");
+        notifyAccountMergePrompt();
+        await reportOperateModeSideEffects("manual");
+        return "switchAnyway";
+      } catch (caught) {
+        toast.error(caught instanceof Error ? caught.message : "切换运营模式失败");
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    }
+    return null;
+  }
+
+  /** 切换运营模式后的提醒：manual 提示在途自动发布，bot 提示滞留稿件。 */
+  async function reportOperateModeSideEffects(nextMode: "bot" | "manual") {
+    try {
+      const residual = await api<{ operateMode: "bot" | "manual"; residual: number; inFlight: number }>("/api/admin/pending-publish/residual");
+      if (nextMode === "manual" && residual.inFlight > 0) {
+        toast.warning(`还有 ${residual.inFlight} 条稿件在自动发布队列里，请到「稿件 · 待发布」点「停止在途自动发布」，避免和手动发布重复。`, { duration: 10000 });
+      }
+      if (nextMode === "bot" && residual.residual > 0) {
+        toast.warning(`有 ${residual.residual} 条待发布稿件没有进入自动队列，请到「稿件 · 待发布」一键补投。`, { duration: 10000 });
+      }
+    } catch {
+      // 提示失败不影响保存结果。
+    }
+  }
+
+  /**
+   * 切换运营模式时告诉运营者：普通用户下次登录会被询问是否绑定旧账号。
+   * 这是有意的产品行为（模式切换往往伴随账号重复），运营者需要知情。
+   */
+  function notifyAccountMergePrompt() {
+    void api<{ enabled: boolean }>("/api/admin/registration-settings")
+      .then(() => {
+        toast.info(
+          "提醒：切换运营模式后，还没绑定邮箱的普通用户下次登录时会被询问是否绑定「之前的账号」。"
+          + "已绑邮箱或已合并过的账号不会再被询问。",
+          { duration: 12000 },
+        );
+      })
+      .catch(() => undefined);
   }
 
   async function saveOAuthSettings(nextSettings: OAuthServerSettings) {
@@ -723,20 +1006,52 @@ export function AdminPage({
     if (!aiForm) return null;
     const rules: AiRules = {
       privatePostAiEnabled: aiForm.privatePostAiEnabled,
+      aiReviewRules: aiForm.aiReviewRules,
+      aiReviewMode: aiForm.aiReviewMode,
+      aiReviewFeedbackEnabled: aiForm.aiReviewFeedbackEnabled,
+      aiReviewConcurrency: aiForm.aiReviewConcurrency,
+      autoModeration: aiForm.autoModeration,
       postTaggingEnabled: aiForm.postTaggingEnabled,
       postTagMaintenanceEnabled: aiForm.postTagMaintenanceEnabled,
       privatePostAggregateDelaySeconds: aiForm.privatePostAggregateDelaySeconds,
       postTriggerKeywords: lines(aiForm.postTriggerKeywordsText),
+      privatePostKeywords: Object.fromEntries(
+        PRIVATE_POST_KEYWORD_FIELDS.map((field) => [field.key, privatePostKeywordLines(aiForm.privatePostKeywordsText[field.key])]),
+      ),
       privatePostPrompt: aiForm.privatePostPrompt.trim(),
     };
+    // 完全空白的通道行（点了「添加通道」还没填）直接丢掉，避免一条空 url 让整次保存 400。
+    const providers = aiForm.providers
+      .filter((provider) => provider.baseUrl.trim() || provider.model.trim() || provider.label.trim())
+      .map((provider) => ({
+        id: provider.id,
+        label: provider.label.trim(),
+        provider: provider.provider.trim() || "openai_compatible",
+        baseUrl: provider.baseUrl.trim(),
+        model: provider.model.trim(),
+        fallbackModels: provider.fallbackModels.slice(0, 6),
+        keyIds: provider.keyIds,
+      }));
+    // value 留空表示沿用同 id 的旧密钥；整表提交，删掉的密钥就真的没了。
+    const apiKeys = aiForm.apiKeys.map((key) => ({
+      id: key.id,
+      label: key.label.trim(),
+      ...(key.value.trim() ? { value: key.value.trim() } : {}),
+    }));
+    const primary = providers[0];
     return {
       enabled: aiForm.enabled,
       mode: aiForm.mode,
-      provider: aiForm.provider.trim(),
-      baseUrl: aiForm.baseUrl.trim(),
-      model: aiForm.model.trim(),
-      apiKey: aiForm.apiKey.trim() || undefined,
-      clearApiKey: aiForm.clearApiKey,
+      // 三列镜像仍按主通道写，兼容只认单通道的旧逻辑（测试连接、导出配置）。
+      ...(primary
+        ? {
+          provider: primary.provider,
+          model: primary.model,
+          ...(primary.baseUrl ? { baseUrl: primary.baseUrl } : {}),
+        }
+        : {}),
+      providers,
+      apiKeys,
       temperature: aiForm.temperature,
       timeoutSeconds: aiForm.timeoutSeconds,
       rules,
@@ -784,6 +1099,64 @@ export function AdminPage({
     } finally {
       setAiTesting(false);
     }
+  }
+
+  async function fetchAiModels(index: number) {
+    const provider = aiForm?.providers[index];
+    if (!provider) return;
+    if (!provider.baseUrl.trim()) {
+      toast.error("先填接口地址，再拉取模型列表。");
+      return;
+    }
+    const keyId = provider.keyIds[0] ?? "";
+    const keyValue = keyId ? aiForm?.apiKeys.find((key) => key.id === keyId)?.value.trim() : "";
+    setAiFetchingModels(provider.id);
+    try {
+      const response = await api<{ ok: boolean; models: LlmModelOption[]; message: string }>("/api/admin/ai/models", {
+        method: "POST",
+        body: JSON.stringify({
+          baseUrl: provider.baseUrl.trim(),
+          keyId: keyId || undefined,
+          apiKey: keyValue || undefined,
+        }),
+      });
+      setAiModelOptions((current) => ({ ...current, [provider.id]: response.models }));
+      if (response.ok) {
+        toast.success(response.message);
+      } else {
+        toast.error(response.message);
+      }
+    } catch (caught) {
+      toast.error(caught instanceof Error ? caught.message : "拉取模型列表失败");
+    } finally {
+      setAiFetchingModels(null);
+    }
+  }
+
+  function pickAiModel(index: number, modelId: string, target: "primary" | "fallback") {
+    const picked = modelId.trim();
+    if (!picked) return;
+    setAiForm((current) => {
+      if (!current) return current;
+      const providers = current.providers.map((provider, providerIndex) => {
+        if (providerIndex !== index) return provider;
+        if (target === "primary") return { ...provider, model: picked };
+        if (provider.fallbackModels.includes(picked) || provider.model === picked) return provider;
+        return { ...provider, fallbackModels: [...provider.fallbackModels, picked].slice(0, 6) };
+      });
+      return { ...current, providers };
+    });
+  }
+
+  function removeAiFallbackModel(index: number, modelId: string) {
+    setAiForm((current) => {
+      if (!current) return current;
+      const providers = current.providers.map((provider, providerIndex) => {
+        if (providerIndex !== index) return provider;
+        return { ...provider, fallbackModels: provider.fallbackModels.filter((item) => item !== modelId) };
+      });
+      return { ...current, providers };
+    });
   }
 
   async function createOAuthClient(form: OAuthClientForm) {
@@ -988,12 +1361,14 @@ export function AdminPage({
           qqUin: botForm.qqUin.trim(),
           displayName: botForm.displayName.trim(),
           reviewGroupId: botForm.reviewGroupId.trim() || undefined,
+          // 显式传值：空串表示不转发；服务端只在字段缺省时才回落到审核群。
+          privateForwardGroupId: botForm.privateForwardGroupId.trim(),
           createPublishTarget: botForm.createPublishTarget,
         } : {
-          platform: "official_qq",
-          appId: botForm.appId.trim(),
-          appSecret: botForm.appSecret.trim(),
+          platform: botForm.platform,
+          ...forumCredentials(botForm),
           displayName: botForm.displayName.trim(),
+          guildId: botForm.guildId.trim(),
           channelId: botForm.channelId.trim(),
         }),
       });
@@ -1024,7 +1399,7 @@ export function AdminPage({
 
   async function updateBotConfig(
     botId: string,
-    patch: Partial<Pick<AdminBotAccount, "displayName" | "enabled" | "reviewGroupId" | "officialAppId" | "officialAppSecret" | "reviewNotificationEnabled" | "reviewQueueAutoReminderEnabled" | "reviewQueueReminderThresholdHours" | "autoFriendRequestApprovalEnabled" | "userMessageReply" | "userMessageReplyCooldownSeconds" | "reviewGroupMessageReply">>,
+    patch: BotConfigPatch,
   ) {
     setBusy(true);
     try {
@@ -1078,7 +1453,7 @@ export function AdminPage({
   }
 
   async function addPublishTarget() {
-    const botAccountId = targetForm.botAccountId || bots.find((bot) => bot.platform === "onebot" || bot.platform === "official_qq")?.id;
+    const botAccountId = targetForm.botAccountId || bots.find((bot) => bot.platform === "onebot" || isQqForumPlatform(bot.platform))?.id;
     if (!botAccountId) {
       toast.error("需要先添加机器人。");
       return;
@@ -1226,7 +1601,8 @@ export function AdminPage({
 
   return (
     <div className="flex h-full min-h-0 flex-col px-4 pt-4">
-      <Tabs value={activeTab} onValueChange={(value) => onTabChange(value as AdminTab)} className="min-h-0 flex-1">
+      <PlatformFeedbackBanner tenantName={selectedTenant.name} />
+      <Tabs value={activeTab} onValueChange={(value) => onTabChange(value as AdminTab)} className="min-h-0 flex-1 overflow-hidden">
         <TabsList className={managementTabsListClassName}>
           <TabsTrigger value="users" className={managementTabsTriggerClassName}>
             用户
@@ -1243,8 +1619,11 @@ export function AdminPage({
           <TabsTrigger value="publish" className={managementTabsTriggerClassName}>
             发布
           </TabsTrigger>
+          <TabsTrigger value="pluginConfig" className={managementTabsTriggerClassName}>
+            插件配置
+          </TabsTrigger>
           <TabsTrigger value="plugins" className={managementTabsTriggerClassName}>
-            插件
+            插件状态
           </TabsTrigger>
         </TabsList>
         {adminLoading ? (
@@ -1287,6 +1666,8 @@ export function AdminPage({
                   setMemberPage(page);
                   writeQueryParams({ member_page: page > 1 ? page : null, page: null });
                 }}
+                currentUserId={currentUserId}
+                enableBroadcast={metadata.enableBroadcast}
                 onFormChange={setMemberForm}
                 onAddMember={() => void addMember()}
                 onRoleChange={(member, role) => void updateMemberRole(member, role)}
@@ -1347,14 +1728,17 @@ export function AdminPage({
               />
             </TabsContent>
 
-            <TabsContent value="metadata" className="mt-4 min-h-0 flex-1 overflow-y-auto pb-24 pr-1 md:pb-6">
+            <TabsContent value="metadata" className="relative mt-4 min-h-0 flex-1 overflow-y-auto pb-24 pr-1 md:pb-6">
               <div className="flex flex-col gap-4">
                 <MetadataPanel
+                  tenantId={selectedTenant.id}
                   form={form}
                   blockedWordsText={blockedWordsText}
                   ocrBlockedWordsEnabled={ocrBlockedWordsEnabled}
                   imageMaxSizeDraft={imageMaxSizeDraft}
                   busy={busy}
+                  hasIngress={Boolean(metadata.enableGuestSubmission)}
+                  onGoToPluginConfig={() => onTabChange("pluginConfig")}
                   onFormChange={setForm}
                   onBlockedWordsTextChange={setBlockedWordsText}
                   onOcrBlockedWordsEnabledChange={setOcrBlockedWordsEnabled}
@@ -1367,77 +1751,91 @@ export function AdminPage({
                   onSave={() => void saveSettings()}
                   onUploaded={onSaved}
                 />
-                {aiSettings && aiForm ? (
-                  <div className="product-surface overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setAiSectionOpen((open) => !open)}
-                      aria-expanded={aiSectionOpen}
-                      className="flex w-full cursor-pointer items-center justify-between gap-3 p-4 text-left"
-                    >
-                      <div>
-                        <p className="text-base font-semibold text-slate-950">LLM 设置</p>
-                        <p className="mt-1 text-sm text-slate-600">配置发布短总结和私聊智能收稿使用的大模型。</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Badge className="rounded-full bg-amber-50 text-amber-700 ring-1 ring-amber-200 shadow-none">按需展开</Badge>
-                        <ChevronDownIcon className={`size-4 shrink-0 text-slate-400 transition-transform ${aiSectionOpen ? "rotate-180" : ""}`} />
-                      </div>
-                    </button>
-                    {aiSectionOpen ? (
-                      <div className="border-t border-slate-200 p-3">
-                        <AdminAiSettingsPanel
-                          settings={aiSettings}
-                          form={aiForm}
-                          busy={busy}
-                          testing={aiTesting}
-                          testResult={aiTestResult}
-                          onFormChange={setAiForm}
-                          onSave={() => void saveAiSettings()}
-                          onTest={() => void testAiSettings()}
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (
-                  <Card className="rounded-md border-slate-200 bg-white shadow-none">
-                    <CardContent className="p-4">
-                      <LoadingBlock title="正在加载 LLM 设置" />
-                    </CardContent>
-                  </Card>
-                )}
-                <div className="product-surface overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setOAuthSectionOpen((open) => !open)}
-                    aria-expanded={oauthSectionOpen}
-                    className="flex w-full cursor-pointer items-center justify-between gap-3 p-4 text-left"
-                  >
-                    <div>
-                      <p className="text-base font-semibold text-slate-950">OAuth 服务</p>
-                      <p className="mt-1 text-sm text-slate-600">第三方应用授权、令牌有效期和应用密钥。</p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Badge className="rounded-full bg-slate-100 text-slate-600 shadow-none">按需展开</Badge>
-                      <ChevronDownIcon className={`size-4 shrink-0 text-slate-400 transition-transform ${oauthSectionOpen ? "rotate-180" : ""}`} />
-                    </div>
-                  </button>
-                  {oauthSectionOpen ? (
-                    <div className="border-t border-slate-200 p-3">
-                      <OAuthPanel
-                        settings={oauthSettings}
-                        clients={oauthClients}
+                <ExpandableSection
+                  title="LLM 设置"
+                  description="配置 LLM 能力、模型通道与密钥，并管理依赖 LLM 的 AI 功能（AI 审核、AI 标签、AI 语义收稿）。"
+                  badge="AI 服务"
+                  tone="amber"
+                >
+                  <div className="grid gap-4">
+                    {aiSettings && aiForm ? (
+                      <AdminAiSettingsPanel
+                        settings={aiSettings}
+                        form={aiForm}
                         busy={busy}
-                        loading={adminLoading}
-                        onSaveSettings={saveOAuthSettings}
-                        onCreateClient={(clientForm) => createOAuthClient(clientForm)}
-                        onUpdateClient={(id, clientForm) => updateOAuthClient(id, clientForm)}
-                        onRotateSecret={(id) => rotateOAuthClientSecret(id)}
-                        onDeleteClient={(id) => deleteOAuthClient(id)}
+                        testing={aiTesting}
+                        testResult={aiTestResult}
+                        modelOptions={aiModelOptions}
+                        fetchingModels={aiFetchingModels}
+                        onFormChange={setAiForm}
+                        onFetchModels={(index) => void fetchAiModels(index)}
+                        onPickModel={pickAiModel}
+                        onRemoveFallbackModel={removeAiFallbackModel}
+                        onSave={() => void saveAiSettings()}
+                        onTest={() => void testAiSettings()}
                       />
+                    ) : (
+                      <LoadingBlock title="正在加载 LLM 设置" />
+                    )}
+                  </div>
+                </ExpandableSection>
+
+                <ExpandableSection
+                  title="学校实体词典与审核反馈"
+                  description="当前租户隔离管理；实体仅用于辅助分析，不会自动成为校园事实或触发审核决定。"
+                  badge="AI 数据"
+                  tone="sky"
+                >
+                  <div className="grid gap-3">
+                    <p className="text-sm text-slate-700">分析 {aiReviewMetrics?.total ?? 0} 条；人工判断一致 {aiReviewMetrics?.feedback.matched ?? 0} 条，覆盖 {aiReviewMetrics?.feedback.overridden ?? 0} 条。</p>
+                    <Button variant="outline" disabled={aiReviewLoading} onClick={() => void (async () => { try { await api("/api/admin/ai-review/snapshots/refresh", { method: "POST", body: JSON.stringify({}) }); toast.success("学校模型快照已更新"); } catch (caught) { toast.error(caught instanceof Error ? caught.message : "快照更新失败"); } })()}>更新学校模型快照</Button>
+                    {aiReviewLoading ? <p className="text-sm text-slate-500">读取中…</p> : null}
+                    <section className="grid gap-2 border-t border-slate-200 pt-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div><p className="text-sm font-semibold text-slate-900">校园关系图</p><p className="text-xs text-slate-500">固定网格布局 · 最多 100 个节点 / 150 条关系</p></div>
+                        <div className="flex gap-2">
+                          <Button size="sm" variant="outline" disabled={aiGraphBusy || aiGraphLoading} onClick={() => void (async () => { setAiGraphLoading(true); try { setAiGraph(capAiReviewGraph(await api<AiReviewGraph>("/api/admin/ai-review/graph"))); } catch (caught) { toast.error(caught instanceof Error ? caught.message : "关系图读取失败"); } finally { setAiGraphLoading(false); } })()}>刷新</Button>
+                          <Button size="sm" disabled={aiGraphBusy} onClick={() => void (async () => { setAiGraphBusy(true); try { const result = await api<{ postsRead: number; relationsStored: number; failed?: number }>("/api/admin/ai-review/graph/extract", { method: "POST", body: JSON.stringify({}) }); if ((result.failed ?? 0) > 0) { toast.error(`扫描 ${result.postsRead} 条，新增/更新 ${result.relationsStored} 条关系，${result.failed} 条抽取失败`); } else { toast.success(`扫描 ${result.postsRead} 条，新增/更新 ${result.relationsStored} 条关系`); } setAiPendingReload((revision) => revision + 1); setAiGraph(capAiReviewGraph(await api<AiReviewGraph>("/api/admin/ai-review/graph"))); } catch (caught) { toast.error(caught instanceof Error ? caught.message : "关系抽取失败"); } finally { setAiGraphBusy(false); } })()}>{aiGraphBusy ? "抽取中…" : "从已发布稿件抽取"}</Button>
+                        </div>
+                      </div>
+                      {aiGraphLoading ? <p className="text-sm text-slate-500">读取关系图…</p> : aiGraph.nodes.length === 0 ? <p className="text-sm text-slate-500">暂无关系，运行抽取后可在此审核。</p> : (
+                        <div className="overflow-x-auto rounded border border-slate-200 bg-white">
+                          <svg role="img" aria-label="校园关系图" viewBox={`0 0 ${Math.max(1, Math.min(10, aiGraph.nodes.length)) * 110 + 20} ${Math.ceil(aiGraph.nodes.length / 10) * 64 + 20}`} className="h-auto min-w-[680px] w-full" style={{ maxHeight: 480 }}>
+                            {aiGraph.edges.map((edge) => { const from = aiGraph.nodes.findIndex((node) => node.id === edge.subject); const to = aiGraph.nodes.findIndex((node) => node.id === edge.object); if (from < 0 || to < 0) return null; const a = graphNodePosition(from); const b = graphNodePosition(to); return <g key={edge.id}><line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={edge.approved ? "#64748b" : "#f59e0b"} strokeWidth="1.5" /><text x={(a.x + b.x) / 2} y={(a.y + b.y) / 2 - 4} textAnchor="middle" fontSize="9" fill="#475569">{graphLabel(edge.predicate, 12)}</text></g>; })}
+                            {aiGraph.nodes.map((node, index) => { const point = graphNodePosition(index); return <g key={node.id}><circle cx={point.x} cy={point.y} r="18" fill="#eff6ff" stroke="#93c5fd" /><text x={point.x} y={point.y + 3} textAnchor="middle" fontSize="9" fill="#1e3a8a">{graphLabel(node.id)}</text></g>; })}
+                          </svg>
+                        </div>
+                      )}
+                      <div className="grid gap-2">{aiPendingLoading ? <p className="text-sm text-slate-500">读取待审核关系…</p> : null}<div className="flex items-center justify-between gap-2 text-xs text-slate-600"><span>待审核 {aiPendingTotal} 条 · 第 {aiPendingPage} / {Math.max(1, Math.ceil(aiPendingTotal / aiPendingPageSize))} 页</span><div className="flex gap-2"><Button size="sm" variant="outline" disabled={aiPendingLoading || aiPendingPage <= 1} onClick={() => setAiPendingPage((page) => page - 1)}>上一页</Button><Button size="sm" variant="outline" disabled={aiPendingLoading || aiPendingPage * aiPendingPageSize >= aiPendingTotal} onClick={() => setAiPendingPage((page) => page + 1)}>下一页</Button></div></div>{aiPendingRelations.map((edge) => <div key={edge.id} className="grid gap-2 rounded border border-amber-200 bg-amber-50/50 p-2 text-xs"><span>{edge.subject} —{edge.predicate}→ {edge.object} · 证据：{edge.evidence || "无"}</span><Button size="sm" variant="outline" disabled={aiGraphBusy} onClick={() => void (async () => { setAiGraphBusy(true); try { const source = await api<{ text: string }>(`/api/admin/ai-review/graph/${edge.id}/source`); setAiGraphSources((current) => ({ ...current, [edge.id]: source.text })); } catch (caught) { toast.error(caught instanceof Error ? caught.message : "来源读取失败"); } finally { setAiGraphBusy(false); } })()}>查看来源稿件</Button>{aiGraphSources[edge.id] ? <pre className="whitespace-pre-wrap rounded bg-white p-2 text-xs">{aiGraphSources[edge.id]}</pre> : null}<Button size="sm" variant="outline" disabled={aiGraphBusy || !aiGraphSources[edge.id]} onClick={() => void (async () => { setAiGraphBusy(true); try { await api(`/api/admin/ai-review/graph/${edge.id}/approve`, { method: "POST", body: JSON.stringify({}) }); setAiPendingRelations((current) => current.filter((item) => item.id !== edge.id)); setAiPendingTotal((total) => Math.max(0, total - 1)); setAiPendingReload((revision) => revision + 1); setAiGraph((current) => capAiReviewGraph({ ...current, edges: current.edges.map((item) => item.id === edge.id ? { ...item, approved: true } : item) })); } catch (caught) { toast.error(caught instanceof Error ? caught.message : "审核关系失败"); } finally { setAiGraphBusy(false); } })()}>批准</Button></div>)}</div>
+                    </section>
+                    <div className="grid gap-2 md:grid-cols-4">
+                      <Select value={aiEntityForm.type} onValueChange={(type) => setAiEntityForm({ ...aiEntityForm, type })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{[["location", "地点"], ["class", "班级"], ["person_alias", "人物别名"], ["organization", "组织"], ["topic", "话题"], ["risky_phrase", "风险短语"], ["service", "校园服务"]].map(([value, label]) => <SelectItem key={value ?? label} value={value ?? "location"}>{label}</SelectItem>)}</SelectContent></Select>
+                      <Input value={aiEntityForm.name} maxLength={120} placeholder="实体名称" onChange={(event) => setAiEntityForm({ ...aiEntityForm, name: event.target.value })} />
+                      <Input value={aiEntityForm.aliases} placeholder="别名，逗号分隔" onChange={(event) => setAiEntityForm({ ...aiEntityForm, aliases: event.target.value })} />
+                      <Select value={aiEntityForm.sensitivity} onValueChange={(sensitivity) => setAiEntityForm({ ...aiEntityForm, sensitivity })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="normal">普通</SelectItem><SelectItem value="sensitive">敏感</SelectItem><SelectItem value="blocked">高风险</SelectItem></SelectContent></Select>
                     </div>
-                  ) : null}
-                </div>
+                    <Button disabled={busy || !aiEntityForm.name.trim()} onClick={() => void (async () => { try { const result = await api<{ entity: (typeof aiReviewEntities)[number] }>("/api/admin/ai-review/entities", { method: "POST", body: JSON.stringify({ ...aiEntityForm, aliases: aiEntityForm.aliases.split(/[，,]/).map((value) => value.trim()).filter(Boolean).slice(0, 20), confidence: 1 }) }); setAiEntityPage(1); setAiEntityReload((revision) => revision + 1); setAiEntityForm({ ...aiEntityForm, name: "", aliases: "" }); } catch (caught) { toast.error(caught instanceof Error ? caught.message : "保存实体失败"); } })()}>添加或更新实体</Button>
+                    <Input aria-label="搜索实体" placeholder="搜索实体名称或别名" value={aiEntityQuery} onChange={(event) => setAiEntityQuery(event.target.value)} />
+                    <div className="flex items-center justify-between gap-2 text-sm"><span>共 {aiEntityTotal} 条{aiEntityScanTruncated ? "（仅扫描前 5000 条，结果可能不完整）" : ""} · 第 {aiEntityPage} / {Math.max(1, Math.ceil(aiEntityTotal / aiEntityPageSize))} 页</span><div className="flex gap-2"><Button size="sm" variant="outline" disabled={aiEntityPage <= 1 || aiReviewLoading} onClick={() => setAiEntityPage((page) => page - 1)}>上一页</Button><Button size="sm" variant="outline" disabled={aiEntityPage * aiEntityPageSize >= aiEntityTotal || aiReviewLoading} onClick={() => setAiEntityPage((page) => page + 1)}>下一页</Button></div></div>
+                    <div className="grid gap-2">{aiReviewEntities.map((entity) => <div key={entity.id} className="flex items-center justify-between gap-3 rounded border p-2 text-sm"><span>{entity.type} · {entity.name}{entity.aliases.length ? `（${entity.aliases.join("、")}）` : ""} · {entity.sensitivity}</span><Button variant="outline" size="sm" onClick={() => void (async () => { try { await api(`/api/admin/ai-review/entities/${entity.id}`, { method: "DELETE" }); if (aiReviewEntities.length === 1 && aiEntityPage > 1) { setAiEntityPage((page) => page - 1); } else { setAiEntityReload((revision) => revision + 1); } } catch (caught) { toast.error(caught instanceof Error ? caught.message : "删除实体失败"); } })()}>删除</Button></div>)}</div>
+                  </div>
+                </ExpandableSection>
+                <ExpandableSection
+                  title="OAuth 服务"
+                  description="第三方应用授权、令牌有效期和应用密钥。"
+                >
+                  <OAuthPanel
+                    settings={oauthSettings}
+                    clients={oauthClients}
+                    busy={busy}
+                    loading={adminLoading}
+                    onSaveSettings={saveOAuthSettings}
+                    onCreateClient={(clientForm) => createOAuthClient(clientForm)}
+                    onUpdateClient={(id, clientForm) => updateOAuthClient(id, clientForm)}
+                    onRotateSecret={(id) => rotateOAuthClientSecret(id)}
+                    onDeleteClient={(id) => deleteOAuthClient(id)}
+                  />
+                </ExpandableSection>
               </div>
             </TabsContent>
 
@@ -1474,6 +1872,9 @@ export function AdminPage({
                 onRefreshLogs={() => void refreshPublishLogs()}
                 onSaveTemplate={(botId, template) => void saveBotPublishTemplate(botId, template)}
               />
+            </TabsContent>
+            <TabsContent value="pluginConfig" className="mt-4 min-h-0 flex-1 overflow-y-auto pb-24 pr-1 md:pb-6">
+              <PluginConfigPage tenantId={selectedTenant.id} metadata={metadata} onSaved={onSaved} />
             </TabsContent>
             <TabsContent value="plugins" className="mt-4 min-h-0 flex-1 overflow-y-auto pb-24 pr-1 md:pb-6">
               <PluginsPanel canToggleGlobalStatus={currentSystemRole === "system_operator"} />
@@ -1554,6 +1955,8 @@ function UsersPanel({
   form,
   busy,
   loading,
+  currentUserId,
+  enableBroadcast,
   onKeywordChange,
   onRoleFilterChange,
   onSortChange,
@@ -1573,6 +1976,8 @@ function UsersPanel({
   form: MemberForm;
   busy: boolean;
   loading: boolean;
+  currentUserId: string;
+  enableBroadcast: boolean;
   onKeywordChange: (value: string) => void;
   onRoleFilterChange: (value: "all" | TenantRole) => void;
   onSortChange: (value: MemberSort) => void;
@@ -1604,6 +2009,7 @@ function UsersPanel({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="submitter">{roleLabels.submitter}</SelectItem>
+              {enableBroadcast ? <SelectItem value="broadcaster">{roleLabels.broadcaster}</SelectItem> : null}
               <SelectItem value="reviewer">{roleLabels.reviewer}</SelectItem>
               <SelectItem value="admin">{roleLabels.admin}</SelectItem>
             </SelectContent>
@@ -1626,6 +2032,7 @@ function UsersPanel({
               <SelectContent>
                 <SelectItem value="all">全部身份</SelectItem>
                 <SelectItem value="submitter">{roleLabels.submitter}</SelectItem>
+                <SelectItem value="broadcaster">{roleLabels.broadcaster}</SelectItem>
                 <SelectItem value="reviewer">{roleLabels.reviewer}</SelectItem>
                 <SelectItem value="admin">{roleLabels.admin}</SelectItem>
               </SelectContent>
@@ -1670,13 +2077,17 @@ function UsersPanel({
                 </div>
               </div>
               <div className="flex items-center gap-2">
+                {member.user.systemRole === "operations_admin" && currentUserId !== member.user.id ? (
+                  <Badge variant="outline" title="运营管理员的墙内管理员身份受平台保护，只有系统运维或本人可以变更">运营管理员</Badge>
+                ) : null}
                 <div onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
-                  <Select value={member.role} onValueChange={(role) => onRoleChange(member, role as TenantRole)}>
+                  <Select value={member.role} onValueChange={(role) => onRoleChange(member, role as TenantRole)} disabled={member.user.systemRole === "operations_admin" && currentUserId !== member.user.id}>
                     <SelectTrigger className="bg-white font-bold">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="submitter">{roleLabels.submitter}</SelectItem>
+                      {enableBroadcast || member.role === "broadcaster" ? <SelectItem value="broadcaster">{roleLabels.broadcaster}</SelectItem> : null}
                       <SelectItem value="reviewer">{roleLabels.reviewer}</SelectItem>
                       <SelectItem value="admin">{roleLabels.admin}</SelectItem>
                     </SelectContent>
@@ -1996,11 +2407,13 @@ function BansPanel({
 }
 
 function MetadataPanel({
+  tenantId,
   form,
   blockedWordsText,
   ocrBlockedWordsEnabled,
   imageMaxSizeDraft,
   busy,
+  hasIngress,
   onFormChange,
   onBlockedWordsTextChange,
   onOcrBlockedWordsEnabledChange,
@@ -2008,12 +2421,16 @@ function MetadataPanel({
   onImageMaxSizeDraftCommit,
   onSave,
   onUploaded,
+  onGoToPluginConfig,
 }: {
+  tenantId: string;
   form: TenantSettingsForm;
   blockedWordsText: string;
   ocrBlockedWordsEnabled: boolean;
   imageMaxSizeDraft: string;
   busy: boolean;
+  /** 是否已开启游客投稿（唯一可自助注册的进站通道）。 */
+  hasIngress: boolean;
   onFormChange: (form: TenantSettingsForm) => void;
   onBlockedWordsTextChange: (value: string) => void;
   onOcrBlockedWordsEnabledChange: (value: boolean) => void;
@@ -2021,6 +2438,8 @@ function MetadataPanel({
   onImageMaxSizeDraftCommit: () => void;
   onSave: () => void;
   onUploaded: () => Promise<void>;
+  /** 跳到「插件配置」页：开启游客投稿（无 Bot 模式唯一进站通道）用。 */
+  onGoToPluginConfig: () => void;
 }) {
   const [logoUploading, setLogoUploading] = useState(false);
   const [draggedServiceIndex, setDraggedServiceIndex] = useState<number | null>(null);
@@ -2061,171 +2480,291 @@ function MetadataPanel({
     <Card className="rounded-md border-slate-200 bg-white shadow-none">
       <CardContent className="p-4">
         <PanelTitle icon={MegaphoneIcon} title="墙面设置" description="校园墙名称、公告、Logo、投稿规则、违禁词和服务入口" color="product-accent-green" />
-        <div className="mt-4 grid gap-3 md:grid-cols-2">
-          <label className="grid gap-1 text-sm font-medium">
-            校园墙名称
-            <Input value={form.tenantName} onChange={(event) => onFormChange({ ...form, tenantName: event.target.value })} />
-          </label>
-          <label className="grid gap-1 text-sm font-medium">
-            访问标识
-            <Input value={form.slug} readOnly className="bg-slate-50 text-slate-500" />
-            <span className="text-xs font-semibold leading-5 text-slate-500">创建校园墙时确定，用于专属访问域名和内部标识，创建后不可修改。</span>
-          </label>
-          <label className="grid gap-1 text-sm font-medium">
-            主题色
-            <span className="flex items-center gap-2">
-              <span className="h-9 w-9 rounded-md border border-slate-200" style={{ backgroundColor: form.themeColor }} />
-              <Input value={form.themeColor} onChange={(event) => onFormChange({ ...form, themeColor: event.target.value })} />
-            </span>
-          </label>
-          <label className="grid gap-1 text-sm font-medium">
-            前台品牌名
-            <Input value={form.brand} onChange={(event) => onFormChange({ ...form, brand: event.target.value })} />
-          </label>
-          <label className="grid gap-1 text-sm font-medium md:col-span-2">
-            前台公告
-            <Textarea
-              className="min-h-24 resize-y bg-white text-sm leading-6"
-              value={form.banner}
-              placeholder="显示在投稿页顶部的公告，可换行。"
-              onChange={(event) => onFormChange({ ...form, banner: event.target.value })}
-            />
-          </label>
-          <label className="grid gap-1 text-sm font-medium md:col-span-2">
-            校园墙 Logo
-            <div className="grid gap-2 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center">
-              <span className="flex h-14 w-14 items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-slate-50">
-                <img src={form.logoUrl.trim() || "/logo.svg"} alt="校园墙 Logo 预览" className="h-full w-full object-contain p-2" />
-              </span>
-              <div className="grid gap-2">
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <Input value={form.logoUrl} placeholder="留空则使用 Campux 默认 Logo" onChange={(event) => onFormChange({ ...form, logoUrl: event.target.value })} />
-                  <Button asChild variant="outline" disabled={busy || logoUploading} className="shrink-0">
-                    <label>
-                      {logoUploading ? "上传中..." : "上传图片"}
-                      <input
-                        type="file"
-                        accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif"
-                        className="hidden"
-                        disabled={busy || logoUploading}
-                        onChange={(event) => {
-                          const file = event.target.files?.[0];
-                          event.target.value = "";
-                          if (file) {
-                            void uploadLogo(file);
-                          }
-                        }}
-                      />
-                    </label>
-                  </Button>
-                </div>
-                <span className="text-xs font-normal text-slate-500">可直接上传 5MB 内的 JPG/PNG/GIF/WebP/HEIC 图片，上传后会自动保存为当前校园墙 Logo；也可以继续手动填写 http(s) 或站内图片地址。</span>
-              </div>
-            </div>
-          </label>
-          <label className="grid gap-1 text-sm font-medium">
-            每个用户同时待审核上限
-            <Input
-              type="number"
-              min={0}
-              max={50}
-              value={form.pendingPostLimit}
-              onChange={(event) => onFormChange({ ...form, pendingPostLimit: Number(event.target.value) })}
-            />
-            <span className="text-xs font-normal text-slate-500">0 表示不限制，默认建议 1 条。</span>
-          </label>
-          <div className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3 md:col-span-2">
-            <label className="grid gap-1 text-sm font-medium md:max-w-xs">
-              单张投稿图片上限 (MB)
-              <Input
-                type="number"
-                step={1}
-                min={MIN_IMAGE_MAX_SIZE_MB}
-                max={MAX_IMAGE_MAX_SIZE_MB}
-                value={imageMaxSizeDraft}
-                disabled={busy}
-                onChange={(event) => onImageMaxSizeDraftChange(event.target.value)}
-                onBlur={onImageMaxSizeDraftCommit}
-              />
-              <span className="text-xs font-normal text-slate-500">允许 {MIN_IMAGE_MAX_SIZE_MB}-{MAX_IMAGE_MAX_SIZE_MB}MB；自动压缩后仍须小于该上限，默认 10MB。</span>
-            </label>
-            <div className="flex items-center justify-between gap-3 border-t border-slate-200 pt-3">
-              <div>
-                <p className="text-sm font-medium text-slate-900">自动压缩投稿图片</p>
-                <p className="text-xs text-slate-500">默认开启；上传原图后立即压缩，关闭后按原图存储并直接校验大小。</p>
-              </div>
-              <Switch
-                checked={form.imageCompressionEnabled}
-                disabled={busy}
-                onCheckedChange={(value) => onFormChange({ ...form, imageCompressionEnabled: value })}
-                aria-label="启用图片压缩"
-              />
-            </div>
+        <div className="mt-4 grid gap-6">
+          <SettingsSection title="基本信息" description="前台看到的墙名、品牌、公告和 Logo。">
             <div className="grid gap-3 md:grid-cols-2">
               <label className="grid gap-1 text-sm font-medium">
-                压缩质量 (40-95)
-                <Input
-                  type="number"
-                  min={40}
-                  max={95}
-                  value={form.imageCompressionQuality}
-                  disabled={!form.imageCompressionEnabled}
-                  onChange={(event) => onFormChange({ ...form, imageCompressionQuality: Number(event.target.value) })}
-                />
-                <span className="text-xs font-normal text-slate-500">JPEG/WebP 质量，默认 80。</span>
+                校园墙名称
+                <Input value={form.tenantName} onChange={(event) => onFormChange({ ...form, tenantName: event.target.value })} />
               </label>
               <label className="grid gap-1 text-sm font-medium">
-                最大边长 (512-4096)
-                <Input
-                  type="number"
-                  min={512}
-                  max={4096}
-                  value={form.imageCompressionMaxDimension}
-                  disabled={!form.imageCompressionEnabled}
-                  onChange={(event) => onFormChange({ ...form, imageCompressionMaxDimension: Number(event.target.value) })}
-                />
-                <span className="text-xs font-normal text-slate-500">宽或高超过该值时按比例缩放，默认 2048。</span>
+                前台品牌名
+                <Input value={form.brand} onChange={(event) => onFormChange({ ...form, brand: event.target.value })} />
+              </label>
+              <label className="grid gap-1 text-sm font-medium">
+                主题色
+                <span className="flex items-center gap-2">
+                  <span className="h-9 w-9 rounded-md border border-slate-200" style={{ backgroundColor: form.themeColor }} />
+                  <Input value={form.themeColor} onChange={(event) => onFormChange({ ...form, themeColor: event.target.value })} />
+                </span>
               </label>
             </div>
-          </div>
-          <div className="grid gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-3 md:col-span-2">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-medium text-slate-900">发布模式</p>
-                <p className="text-xs text-slate-500">控制审核通过的稿件如何发到 QQ 空间说说。</p>
+            <label className="grid gap-1 text-sm font-medium">
+              前台公告
+              <Textarea
+                className="min-h-20 resize-y bg-white text-sm leading-6"
+                value={form.banner}
+                placeholder="显示在投稿页顶部的公告，可换行。"
+                onChange={(event) => onFormChange({ ...form, banner: event.target.value })}
+              />
+            </label>
+            <div className="grid gap-1 text-sm font-medium">
+              校园墙 Logo
+              <div className="grid gap-2 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center">
+                <span className="flex h-14 w-14 items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-slate-50">
+                  <img src={form.logoUrl.trim() || "/logo.svg"} alt="校园墙 Logo 预览" className="h-full w-full object-contain p-2" />
+                </span>
+                <div className="grid gap-2">
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Input value={form.logoUrl} placeholder="留空则使用 Campux 默认 Logo" onChange={(event) => onFormChange({ ...form, logoUrl: event.target.value })} />
+                    <Button asChild variant="outline" disabled={busy || logoUploading} className="shrink-0">
+                      <label>
+                        {logoUploading ? "上传中..." : "上传图片"}
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif"
+                          className="hidden"
+                          disabled={busy || logoUploading}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = "";
+                            if (file) {
+                              void uploadLogo(file);
+                            }
+                          }}
+                        />
+                      </label>
+                    </Button>
+                  </div>
+                  <span className="text-xs font-normal text-slate-500">可直接上传 5MB 内的 JPG/PNG/GIF/WebP/HEIC 图片，上传后会自动保存为当前校园墙 Logo；也可以继续手动填写 http(s) 或站内图片地址。</span>
+                </div>
               </div>
             </div>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <button
-                type="button"
+            <p className="text-xs leading-5 text-slate-500">
+              访问标识：<span className="font-mono text-slate-600">{form.slug}</span> · 创建时确定，用于专属域名和内部标识，创建后不可修改。
+            </p>
+          </SettingsSection>
+
+          <SettingsSection title="投稿与审核" description="投稿页展示的规则、待审核数量和图片处理方式。">
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="grid gap-1 text-sm font-medium md:col-span-2">
+                投稿规则，每行一条
+                <Textarea className="min-h-28" value={form.postRulesText} onChange={(event) => onFormChange({ ...form, postRulesText: event.target.value })} />
+              </label>
+              <label className="grid gap-1 text-sm font-medium md:col-span-2">
+                投稿违禁词，每行一个词
+                <Textarea
+                  className="min-h-28"
+                  value={blockedWordsText}
+                  disabled={busy}
+                  onChange={(event) => onBlockedWordsTextChange(event.target.value)}
+                />
+                <span className="text-xs font-normal text-slate-500">投稿内容命中违禁词后将无法提交。</span>
+              </label>
+              <SettingsSwitchRow
+                title="图片文字违禁词识别"
+                description="开启后，投稿图片中的文字也会匹配上方违禁词。识别服务异常时正常放行投稿。"
+                checked={ocrBlockedWordsEnabled}
                 disabled={busy}
-                onClick={() => onFormChange({ ...form, publishMode: "single" })}
-                className={`rounded-md border px-3 py-2 text-left transition ${
-                  form.publishMode === "single"
-                    ? "border-sky-500 bg-sky-50 ring-1 ring-sky-200"
-                    : "border-slate-200 bg-white hover:border-slate-300"
-                }`}
-              >
-                <p className="text-sm font-semibold text-slate-900">逐条发布</p>
-                <p className="text-xs text-slate-500">每条稿件单独发一条说说（默认）。</p>
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onFormChange({ ...form, publishMode: "accumulate" })}
-                className={`rounded-md border px-3 py-2 text-left transition ${
-                  form.publishMode === "accumulate"
-                    ? "border-sky-500 bg-sky-50 ring-1 ring-sky-200"
-                    : "border-slate-200 bg-white hover:border-slate-300"
-                }`}
-              >
-                <p className="text-sm font-semibold text-slate-900">批量发布</p>
-                <p className="text-xs text-slate-500">攒够设定的图片数量，把多条稿件合并成一条说说发出。</p>
-              </button>
+                ariaLabel="启用图片文字违禁词识别"
+                onChange={onOcrBlockedWordsEnabledChange}
+              />
+              <label className="grid gap-1 text-sm font-medium">
+                每个用户同时待审核上限
+                <Input
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={form.pendingPostLimit}
+                  onChange={(event) => onFormChange({ ...form, pendingPostLimit: Number(event.target.value) })}
+                />
+                <span className="text-xs font-normal leading-5 text-slate-500">0 表示不限制，默认建议 1 条。</span>
+              </label>
             </div>
-            {form.publishMode === "accumulate" ? (
-              <div className="grid gap-3">
-                <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+              <div className="grid gap-3 md:grid-cols-2">
+                <label className="grid gap-1 text-sm font-medium">
+                  单张投稿图片上限 (MB)
+                  <Input
+                    type="number"
+                    step={1}
+                    min={MIN_IMAGE_MAX_SIZE_MB}
+                    max={MAX_IMAGE_MAX_SIZE_MB}
+                    value={imageMaxSizeDraft}
+                    disabled={busy}
+                    onChange={(event) => onImageMaxSizeDraftChange(event.target.value)}
+                    onBlur={onImageMaxSizeDraftCommit}
+                  />
+                  <span className="text-xs font-normal text-slate-500">允许 {MIN_IMAGE_MAX_SIZE_MB}-{MAX_IMAGE_MAX_SIZE_MB}MB；自动压缩后仍须小于该上限，默认 10MB。</span>
+                </label>
+              </div>
+              <div className="flex items-start justify-between gap-3 border-t border-slate-200 pt-3">
+                <div>
+                  <p className="text-sm font-medium text-slate-900">自动压缩投稿图片</p>
+                  <p className="mt-0.5 text-xs leading-5 text-slate-500">默认开启；上传原图后立即压缩，关闭后按原图存储并直接校验大小。</p>
+                </div>
+                <Switch
+                  checked={form.imageCompressionEnabled}
+                  disabled={busy}
+                  onCheckedChange={(value) => onFormChange({ ...form, imageCompressionEnabled: value })}
+                  aria-label="启用图片压缩"
+                  className="mt-0.5 shrink-0"
+                />
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                <label className="grid gap-1 text-sm font-medium">
+                  压缩质量 (40-95)
+                  <Input
+                    type="number"
+                    min={40}
+                    max={95}
+                    value={form.imageCompressionQuality}
+                    disabled={!form.imageCompressionEnabled}
+                    onChange={(event) => onFormChange({ ...form, imageCompressionQuality: Number(event.target.value) })}
+                  />
+                  <span className="text-xs font-normal text-slate-500">JPEG/WebP 质量，默认 80。</span>
+                </label>
+                <label className="grid gap-1 text-sm font-medium">
+                  最大边长 (512-4096)
+                  <Input
+                    type="number"
+                    min={512}
+                    max={4096}
+                    value={form.imageCompressionMaxDimension}
+                    disabled={!form.imageCompressionEnabled}
+                    onChange={(event) => onFormChange({ ...form, imageCompressionMaxDimension: Number(event.target.value) })}
+                  />
+                  <span className="text-xs font-normal text-slate-500">宽或高超过该值时按比例缩放，默认 2048。</span>
+                </label>
+              </div>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            title="注册与邮箱验证"
+            description="控制同学怎么注册进墙：是否需要邮箱验证码、接受哪些邮箱后缀、用哪套发件服务。"
+          >
+            {/* 按 tenantId 重挂载：切墙时彻底丢弃上一个墙的表单与测试状态，
+                避免迟到的测试结果写进新墙。 */}
+            <RegistrationSettingsPanel key={tenantId} tenantId={tenantId} busy={busy} />
+          </SettingsSection>
+
+          <SettingsSection title="发布与通知" description="审核通过后怎么发到 QQ 空间、自动发布节奏和通知开关。">
+            <div className="grid gap-3">
+              <SettingsField label="运营模式" hint="无 Bot 模式不接入墙号机器人：审核通过的稿件停在「稿件 · 待发布」，由管理员渲染、手动发出后点「确认已发布」。">
+                <ChoiceGroup
+                  value={form.operateMode}
+                  disabled={busy}
+                  onChange={(value) => onFormChange({ ...form, operateMode: value })}
+                  options={[
+                    { value: "bot", label: "墙号机器人发布", hint: "审核通过后由墙号自动发到 QQ 空间。" },
+                    { value: "manual", label: "无 Bot 模式运营", hint: "不接入机器人，由管理员手动发布并在待发布页确认。" },
+                  ]}
+                />
+              </SettingsField>
+              {form.operateMode === "manual" ? (
+                <div className="grid gap-3 rounded-md border border-sky-200 bg-sky-50/60 px-3 py-3 dark:border-sky-900 dark:bg-sky-950/30">
+                  <p className="text-xs font-bold leading-5 text-sky-900 dark:text-sky-100">
+                    无 Bot 模式补充设置。普通同学靠「游客投稿」自助注册进站，
+                    审核通过后管理员在「稿件 · 待发布」渲染图片、复制文案、手动发到 QQ 空间再回来确认。
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="grid gap-1 text-sm font-medium">
+                      墙号 QQ（渲染图角落）
+                      <Input
+                        value={form.manualWallQq}
+                        disabled={busy}
+                        inputMode="numeric"
+                        placeholder="例如 123456789"
+                        onChange={(event) => onFormChange({ ...form, manualWallQq: event.target.value.replace(/\D/g, "") })}
+                      />
+                      <span className="text-xs font-normal text-slate-500">留空则渲染图角落使用默认头像。</span>
+                    </label>
+                    <label className="grid gap-1 text-sm font-medium">
+                      说说文案前缀（可选）
+                      <Input
+                        value={form.manualPublishTemplate.customText}
+                        disabled={busy}
+                        maxLength={200}
+                        placeholder="例如：#校园墙投稿"
+                        onChange={(event) => onFormChange({
+                          ...form,
+                          manualPublishTemplate: { ...form.manualPublishTemplate, customText: event.target.value },
+                        })}
+                      />
+                    </label>
+                    <label className="grid gap-1 text-sm font-medium">
+                      说说文案后缀（可选）
+                      <Input
+                        value={form.manualPublishTemplate.suffixText}
+                        disabled={busy}
+                        maxLength={200}
+                        placeholder="例如：欢迎私信投稿"
+                        onChange={(event) => onFormChange({
+                          ...form,
+                          manualPublishTemplate: { ...form.manualPublishTemplate, suffixText: event.target.value },
+                        })}
+                      />
+                    </label>
+                    <div className="grid content-start gap-2 text-xs font-bold text-slate-600 dark:text-slate-300">
+                      <label className="inline-flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={form.manualPublishTemplate.includePostId}
+                          disabled={busy}
+                          onChange={(event) => onFormChange({
+                            ...form,
+                            manualPublishTemplate: { ...form.manualPublishTemplate, includePostId: event.target.checked },
+                          })}
+                        />
+                        文案里带「#稿件编号」
+                      </label>
+                      <label className="inline-flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={form.manualPublishTemplate.includeAuthorQq}
+                          disabled={busy}
+                          onChange={(event) => onFormChange({
+                            ...form,
+                            manualPublishTemplate: { ...form.manualPublishTemplate, includeAuthorQq: event.target.checked },
+                          })}
+                        />
+                        实名稿件文案里带「@作者QQ」（匿名稿件不会带）
+                      </label>
+                    </div>
+                  </div>
+                  {!hasIngress ? (
+                    <div className="grid gap-2 rounded-md bg-amber-100 px-2 py-1.5 text-xs font-bold text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+                      <p>当前没有开启任何自助进站通道：请开启「游客投稿」插件，否则普通同学无法注册进入本墙。</p>
+                      <div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={busy}
+                          className="h-7 px-2 text-xs"
+                          onClick={onGoToPluginConfig}
+                        >
+                          去插件配置开启
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              <SettingsField label="发布模式" hint="控制审核通过的稿件如何发到 QQ 空间说说。">
+                <ChoiceGroup
+                  value={form.publishMode}
+                  disabled={busy}
+                  onChange={(value) => onFormChange({ ...form, publishMode: value })}
+                  options={[
+                    { value: "single", label: "逐条发布", hint: "每条稿件单独发一条说说（默认）。" },
+                    { value: "accumulate", label: "批量发布", hint: "攒够设定的图片数量，把多条稿件合并成一条说说发出。" },
+                  ]}
+                />
+              </SettingsField>
+              {form.publishMode === "accumulate" ? (
+                <div className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+                  <div className="grid gap-3 sm:grid-cols-3">
                   <label className="grid gap-1 text-sm font-medium">
                     图片数量下限
                     <Input
@@ -2271,116 +2810,47 @@ function MetadataPanel({
                 </p>
               </div>
             ) : null}
-          </div>
-          <div className="flex items-center justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3 md:col-span-2">
-            <div>
-              <p className="text-sm font-medium text-slate-900">说说文字 AI 总结</p>
-              <p className="text-xs text-slate-500">开启后，发布说说时在 @原作者 之后追加一句不超过 16 字的 AI 总结（仅说说文字，不影响渲染图）。批量发送时每条子稿件各自生成。需先在下方 LLM 设置中配置并启用，否则不会生成。</p>
-            </div>
-            <Switch
-              checked={form.publishLlmSummaryEnabled}
-              disabled={busy}
-              onCheckedChange={(value) => onFormChange({ ...form, publishLlmSummaryEnabled: value })}
-              aria-label="启用说说文字 AI 总结"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3 md:col-span-2">
-            <div>
-              <p className="text-sm font-medium text-slate-900">Bot 多彩消息</p>
-              <p className="text-xs text-slate-500">开启后机器人反馈消息和对话框投稿流程中的提示语均使用多风格随机语句，更具趣味性。</p>
-            </div>
-            <Switch
-              checked={form.botStylishMessagesEnabled}
-              disabled={busy}
-              onCheckedChange={(value) => onFormChange({ ...form, botStylishMessagesEnabled: value })}
-              aria-label="启用 Bot 多彩消息"
-            />
-          </div>
-          <details className="rounded-md border border-slate-200 bg-slate-50 md:col-span-2">
-            <summary className="cursor-pointer px-3 py-2 text-sm font-semibold text-slate-700">多彩稿件</summary>
-            <div className="grid gap-3 border-t border-slate-200 p-3">
-              <div className="flex items-center justify-between gap-3">
+              <div className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
                 <div>
-                  <p className="text-sm font-medium text-slate-900">Markdown 渲染</p>
-                  <p className="text-xs text-slate-500">开启后，稿件正文中的 Markdown 语法（表格、列表、引用等）会渲染为对应样式（图片和代码块不会渲染）。</p>
+                  <p className="text-sm font-medium text-slate-900">自动发布频率限制</p>
+                  <p className="text-xs leading-5 text-slate-500">按校园墙统计成功发布的独立稿件数；批量发布时每篇稿件各计 1 次，多发布目标不会重复计数。触顶后自动等到下一自然小时或自然日继续；0 表示不设该项上限。</p>
                 </div>
-                <Switch
-                  checked={form.enableMarkdownRender}
-                  disabled={busy}
-                  onCheckedChange={(value) => onFormChange({ ...form, enableMarkdownRender: value })}
-                  aria-label="启用 Markdown 渲染"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-medium text-slate-900">多彩投稿</p>
-                  <p className="text-xs text-slate-500">开启后，投稿页"高级功能"中可选背景颜色和文字颜色，需展开后使用。</p>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <label className="grid gap-1 text-sm font-medium">
+                    每小时上限
+                    <Input type="number" min={0} max={10000} value={form.publishRateLimitHourly} disabled={busy} onChange={(event) => onFormChange({ ...form, publishRateLimitHourly: Number(event.target.value) })} />
+                  </label>
+                  <label className="grid gap-1 text-sm font-medium">
+                    每日上限
+                    <Input type="number" min={0} max={10000} value={form.publishRateLimitDaily} disabled={busy} onChange={(event) => onFormChange({ ...form, publishRateLimitDaily: Number(event.target.value) })} />
+                  </label>
                 </div>
-                <Switch
-                  checked={form.enableColorSelection}
-                  disabled={busy}
-                  onCheckedChange={(value) => onFormChange({ ...form, enableColorSelection: value })}
-                  aria-label="启用多彩投稿"
-                />
+                {form.publishRateLimitHourly > 0 && form.publishRateLimitDaily > 0 && form.publishRateLimitHourly * 12 > form.publishRateLimitDaily ? (
+                  <p className="text-xs font-semibold text-rose-600">每小时上限 × 12 不能超过每日上限。</p>
+                ) : null}
               </div>
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-medium text-slate-900">字体选择</p>
-                  <p className="text-xs text-slate-500">开启后，投稿页"高级功能"中可选字体（含多种艺术字体），选择非默认字体投稿前需预览确认。</p>
-                </div>
-                <Switch
-                  checked={form.enableFontSelection}
-                  disabled={busy}
-                  onCheckedChange={(value) => onFormChange({ ...form, enableFontSelection: value })}
-                  aria-label="启用字体选择"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-medium text-slate-900">匿名头像选择</p>
-                  <p className="text-xs text-slate-500">开启后，用户开启匿名展示时可在"高级功能"中选择匿名头像，稿件渲染时使用所选 SVG 头像。</p>
-                </div>
-                <Switch
-                  checked={form.enableAnonymousAvatarSelection}
-                  disabled={busy}
-                  onCheckedChange={(value) => onFormChange({ ...form, enableAnonymousAvatarSelection: value })}
-                  aria-label="启用匿名头像选择"
-                />
-              </div>
+              <SettingsSwitchRow
+                title="说说文字 AI 总结"
+                description="开启后，发布说说时在 @原作者 之后追加一句不超过 16 字的 AI 总结（仅说说文字，不影响渲染图）。批量发送时每条子稿件各自生成。需先在下方 LLM 设置中配置并启用，否则不会生成。"
+                checked={form.publishLlmSummaryEnabled}
+                disabled={busy}
+                ariaLabel="启用说说文字 AI 总结"
+                onChange={(value) => onFormChange({ ...form, publishLlmSummaryEnabled: value })}
+              />
+              <SettingsSwitchRow
+                title="关注稿件评论通知"
+                description="开启后，用户关注的稿件有新评论时，会按计划私信推送评论摘要（每天 10:00 / 22:00）。关闭后停止推送，稿件页的「关注评论」仍可使用。"
+                checked={form.followedPostCommentNotifyEnabled}
+                disabled={busy}
+                ariaLabel="启用关注稿件评论通知"
+                onChange={(value) => onFormChange({ ...form, followedPostCommentNotifyEnabled: value })}
+              />
             </div>
-          </details>
-          <label className="grid gap-1 text-sm font-medium md:col-span-2">
-            投稿规则，每行一条
-            <Textarea className="min-h-32" value={form.postRulesText} onChange={(event) => onFormChange({ ...form, postRulesText: event.target.value })} />
-          </label>
-          <label className="grid gap-1 text-sm font-medium md:col-span-2">
-            投稿违禁词，每行一个词
-            <Textarea
-              className="min-h-32"
-              value={blockedWordsText}
-              disabled={busy}
-              onChange={(event) => onBlockedWordsTextChange(event.target.value)}
-            />
-            <span className="text-xs font-normal text-slate-500">每行一个词，投稿内容命中后将无法提交。</span>
-          </label>
-          <div className="flex items-center justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3 md:col-span-2">
-            <div>
-              <p className="text-sm font-medium text-slate-900">图片文字违禁词识别</p>
-              <p className="text-xs text-slate-500">开启后，投稿图片中的文字也会匹配上方违禁词；识别服务异常时将正常放行投稿。</p>
-            </div>
-            <Switch
-              checked={ocrBlockedWordsEnabled}
-              disabled={busy}
-              onCheckedChange={onOcrBlockedWordsEnabledChange}
-              aria-label="启用图片文字违禁词识别"
-            />
-          </div>
-          <section className="overflow-hidden rounded-md border border-slate-200 bg-slate-50 md:col-span-2">
-            <div className="flex flex-col gap-3 border-b border-slate-200 px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900">服务入口</h3>
-                <p className="mt-0.5 text-xs leading-5 text-slate-500">维护服务页里的校园入口；修改名称、修改密码和投稿规则等账户入口会自动保留。</p>
-              </div>
+          </SettingsSection>
+
+          <SettingsSection title="服务入口" description="维护服务页里的校园入口；修改名称、修改密码和投稿规则等账户入口会自动保留。">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-xs leading-5 text-slate-500">按顺序显示在服务页，拖动左侧手柄可以调整顺序。</p>
               <Button
                 type="button"
                 size="sm"
@@ -2393,6 +2863,7 @@ function MetadataPanel({
                 添加入口
               </Button>
             </div>
+            <div className="overflow-hidden rounded-md border border-slate-200">
 
             {form.services.length === 0 ? (
               <div className="px-4 py-8 text-center">
@@ -2502,14 +2973,153 @@ function MetadataPanel({
                 ))}
               </div>
             )}
-          </section>
+            </div>
+          </SettingsSection>
         </div>
-        <Button className="mt-4 px-5 font-medium" disabled={busy || logoUploading} onClick={onSave}>
-          <SaveIcon data-icon="inline-start" />
-          保存墙面设置
-        </Button>
+        <SettingsSaveFooter hint="保存后立即对前台生效；Logo 上传会单独保存。" className="mt-5">
+          <Button className="font-medium" disabled={busy || logoUploading} onClick={onSave}>
+            <SaveIcon data-icon="inline-start" />
+            保存墙面设置
+          </Button>
+        </SettingsSaveFooter>
       </CardContent>
     </Card>
+  );
+}
+
+function FallbackModelInput({
+  disabled,
+  onAdd,
+}: {
+  disabled?: boolean;
+  onAdd: (modelId: string) => void;
+}) {
+  const [value, setValue] = useState("");
+
+  function submit() {
+    const picked = value.trim();
+    if (!picked) return;
+    onAdd(picked);
+    setValue("");
+  }
+
+  return (
+    <div className="flex flex-col gap-2 sm:flex-row">
+      <Input
+        className="font-mono text-xs"
+        value={value}
+        placeholder="填写模型名，例如 gpt-4.1-mini"
+        disabled={disabled}
+        onChange={(event) => setValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          submit();
+        }}
+      />
+      <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={submit}>
+        添加
+      </Button>
+    </div>
+  );
+}
+
+function AiReviewFeatureSettings({
+  form,
+  busy,
+  testing,
+  onFormChange,
+}: {
+  form: AiSettingsForm;
+  busy: boolean;
+  testing: boolean;
+  onFormChange: (form: AiSettingsForm) => void;
+}) {
+  const disabled = busy || testing;
+  const mode = form.aiReviewMode;
+  return (
+    <section className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+      <div>
+        <p className="text-sm font-medium text-slate-900">AI 审核</p>
+        <p className="mt-1 text-xs leading-5 text-slate-500">依赖上方 LLM 能力。当前模式：{mode === "auto" ? "自动决策" : mode === "assist" ? "仅人工参考" : mode === "shadow" ? "仅审计记录" : "关闭"}。</p>
+      </div>
+      <label className="grid max-w-sm gap-1 text-sm font-medium">
+        审核模式
+        <Select value={mode} disabled={disabled} onValueChange={(value) => onFormChange({ ...form, aiReviewMode: value as AiSettingsForm["aiReviewMode"] })}>
+          <SelectTrigger><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="off">关闭</SelectItem>
+            <SelectItem value="shadow">仅审计记录</SelectItem>
+            <SelectItem value="assist">仅人工参考</SelectItem>
+            <SelectItem value="auto">自动决策（有风险）</SelectItem>
+          </SelectContent>
+        </Select>
+        <span className="text-xs font-normal text-slate-500">模型只生成建议，不是最终决定。服务端按自动审核开关、紧急暂停、风险等级、AI 建议动作与置信度门槛处理；不符合条件或无法判断时转人工。</span>
+      </label>
+      <label className="grid max-w-sm gap-1 text-sm font-medium">
+        并发审核数（1-5）
+        <Input
+          type="number"
+          min={1}
+          max={5}
+          step={1}
+          value={form.aiReviewConcurrency}
+          disabled={disabled}
+          onChange={(event) => onFormChange({ ...form, aiReviewConcurrency: Math.min(5, Math.max(1, Math.trunc(Number(event.target.value) || 1))) })}
+        />
+        <span className="text-xs font-normal text-slate-500">同时进行的 AI 审核请求上限。短时间内超过该数量时会自动排队等待，不会跳过分析。</span>
+      </label>
+      <p className="text-xs leading-5 text-slate-600">建议与执行分开：AI 生成审核建议；是否自动执行由服务端安全门控决定。无法自动判断或未通过置信度门槛时，仍由审核员处理。</p>
+      <div className="grid gap-3 rounded-md border border-slate-200 bg-white p-3">
+        <p className="text-sm font-medium text-slate-900">自动决策参数 · {mode === "auto" ? "当前模式生效" : "仅在自动决策模式生效"}</p>
+        {mode === "auto" ? <p className="text-xs text-amber-800">自动决策可能自动通过或拒绝投稿；保存前请确认下方策略、校准门槛和延迟设置。</p> : null}
+        <label className="flex items-center justify-between text-sm">启用自动审核<Switch checked={form.autoModeration.enabled} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, enabled: checked } })} /></label>
+        <label className="flex items-center justify-between text-sm">墙内紧急暂停<Switch checked={form.autoModeration.globalKillSwitch} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, globalKillSwitch: checked } })} /></label>
+        <label className="flex items-center justify-between text-sm">启用低风险自动通过<Switch checked={form.autoModeration.autoApproveEnabled} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoApproveEnabled: checked } })} /></label>
+        <label className="flex items-center justify-between text-sm">启用 AI 建议自动拒绝<Switch checked={form.autoModeration.autoRejectEnabled} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoRejectEnabled: checked } })} /></label>
+        <div className="grid gap-2 md:grid-cols-2">
+          <label className="grid gap-1 text-sm">自动通过最低置信度<Input type="number" min={0.9} max={1} step="any" value={form.autoModeration.autoApproveMinimumConfidence} disabled={disabled || mode !== "auto"} onChange={(event) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoApproveMinimumConfidence: Number(event.target.value) } })} /></label>
+          <label className="grid gap-1 text-sm">自动拒绝最低置信度<Input type="number" min={0.9} max={1} step="any" value={form.autoModeration.autoRejectMinimumConfidence} disabled={disabled || mode !== "auto"} onChange={(event) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoRejectMinimumConfidence: Number(event.target.value) } })} /></label>
+          <label className="grid gap-1 text-sm">延迟执行秒数<Input type="number" min={30} max={120} value={form.autoModeration.delaySeconds} disabled={disabled || mode !== "auto"} onChange={(event) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, delaySeconds: Number(event.target.value) } })} /></label>
+        </div>
+      </div>
+      <div className="grid gap-2 border-t border-slate-200 pt-3">
+        <label className="flex items-center justify-between gap-3 text-sm font-medium">
+          人工审核反馈（用于训练 AI）
+          <Switch
+            checked={form.aiReviewFeedbackEnabled}
+            disabled={disabled}
+            onCheckedChange={(checked) => onFormChange({ ...form, aiReviewFeedbackEnabled: checked })}
+            aria-label="启用人工审核反馈用于训练 AI"
+          />
+        </label>
+        <p className="text-xs leading-5 text-slate-500">开启后，审核员完成人工审核时可记录「AI 判断正确 / 人工纠正」反馈，并用于自动审核校准和校园模型快照；关闭后审核页隐藏反馈入口，服务端不再收集，也不再使用历史反馈训练。</p>
+      </div>
+      <div className="grid gap-3 border-t border-slate-200 pt-3">
+        <p className="text-sm font-medium text-slate-900">审核规则</p>
+        <label className="flex items-center justify-between gap-3 text-sm font-medium">
+          根据规则审核
+          <Switch checked={form.aiReviewRules.ruleBasedReview} disabled={disabled} onCheckedChange={(checked) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, ruleBasedReview: checked } })} />
+        </label>
+        {form.aiReviewRules.ruleBasedReview ? <p className="text-xs leading-5 text-slate-600">开启后 AI 审核会读取本墙「墙面设置 → 投稿规则」，逐条对照并在审核意见中写明违反的规则条目。</p> : null}
+        <label className="grid gap-1 text-sm font-medium">
+          墙号风格/审核原则
+          <Textarea value={form.aiReviewRules.tone} maxLength={500} disabled={disabled} onChange={(event) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, tone: event.target.value } })} placeholder="例如：保护未成年人隐私；表达轻松，不放大未经证实的校园纠纷。" />
+        </label>
+        <label className="mt-3 grid max-w-sm gap-1 text-sm font-medium">
+          需重点检查的内容（每行一条）
+          <Textarea value={form.aiReviewRules.blockedPatterns.join("\n")} disabled={disabled} onChange={(event) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, blockedPatterns: lines(event.target.value).slice(0, 100) } })} placeholder="泄露联系方式\n针对个人挂人" />
+        </label>
+        <label className="mt-3 grid max-w-sm gap-1 text-sm font-medium">
+          允许的投稿类别（每行一条）
+          <Textarea value={form.aiReviewRules.allowedCategories.join("\n")} disabled={disabled} onChange={(event) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, allowedCategories: lines(event.target.value).slice(0, 40) } })} placeholder="表白\n失物招领\n树洞" />
+        </label>
+        <label className="mt-3 flex items-center justify-between gap-3 text-sm font-medium">
+          严格检查个人隐私
+          <Switch checked={form.aiReviewRules.strictPrivacy} disabled={disabled} onCheckedChange={(checked) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, strictPrivacy: checked } })} />
+        </label>
+      </div>
+    </section>
   );
 }
 
@@ -2519,7 +3129,12 @@ function AdminAiSettingsPanel({
   busy,
   testing,
   testResult,
+  modelOptions,
+  fetchingModels,
   onFormChange,
+  onFetchModels,
+  onPickModel,
+  onRemoveFallbackModel,
   onSave,
   onTest,
 }: {
@@ -2528,7 +3143,12 @@ function AdminAiSettingsPanel({
   busy: boolean;
   testing: boolean;
   testResult: LlmTestResult | null;
+  modelOptions: Record<string, LlmModelOption[]>;
+  fetchingModels: string | null;
   onFormChange: (form: AiSettingsForm) => void;
+  onFetchModels: (index: number) => void;
+  onPickModel: (index: number, modelId: string, target: "primary" | "fallback") => void;
+  onRemoveFallbackModel: (index: number, modelId: string) => void;
   onSave: () => void;
   onTest: () => void;
 }) {
@@ -2552,51 +3172,269 @@ function AdminAiSettingsPanel({
             <Switch checked={form.enabled} disabled={busy || testing} onCheckedChange={(enabled) => onFormChange({ ...form, enabled })} />
           </div>
 
-          <div className="grid gap-3 md:grid-cols-2">
-            <label className="grid gap-1 text-sm font-medium">
-              模式
-              <Select value={form.mode} disabled={busy || testing} onValueChange={(mode) => onFormChange({ ...form, mode: mode as "local" | "llm" })}>
-                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="local">本地规则</SelectItem>
-                  <SelectItem value="llm">LLM</SelectItem>
-                </SelectContent>
-              </Select>
-            </label>
-            <label className="grid gap-1 text-sm font-medium">
-              服务商
-              <Input value={form.provider} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, provider: event.target.value })} />
-            </label>
-            <label className="grid gap-1 text-sm font-medium md:col-span-2">
-              接口地址
-              <Input value={form.baseUrl} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, baseUrl: event.target.value })} />
-            </label>
-            <label className="grid gap-1 text-sm font-medium">
-              模型
-              <Input value={form.model} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, model: event.target.value })} />
-            </label>
-            <label className="grid gap-1 text-sm font-medium">
-              API 密钥
-              <Input
-                type="password"
-                name="apiKey"
-                value={form.apiKey}
-                placeholder={settings.apiKeyConfigured ? "保持不变" : "未配置"}
-                disabled={busy || testing}
-                onChange={(event) => onFormChange({ ...form, apiKey: event.target.value, clearApiKey: false })}
-              />
-            </label>
-            <label className="grid gap-1 text-sm font-medium">
-              随机度
-              <Input type="number" step="0.1" min={0} max={1} value={form.temperature} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, temperature: Number(event.target.value) })} />
-            </label>
-            <label className="grid gap-1 text-sm font-medium">
-              超时秒数
-              <Input type="number" min={5} max={120} value={form.timeoutSeconds} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, timeoutSeconds: Number(event.target.value) })} />
-            </label>
+          <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+            <p className="text-sm font-medium text-slate-900">模式与预算</p>
+            <p className="mt-1 text-xs text-slate-500">LLM 模式下按通道顺序降级：先换备用模型，再换下一把密钥，最后换下一个通道。</p>
+            <div className="mt-3 grid gap-3 md:grid-cols-3">
+              <label className="grid gap-1 text-sm font-medium">
+                模式
+                <Select value={form.mode} disabled={busy || testing} onValueChange={(mode) => onFormChange({ ...form, mode: mode as "local" | "llm" })}>
+                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="local">本地规则</SelectItem>
+                    <SelectItem value="llm">LLM</SelectItem>
+                  </SelectContent>
+                </Select>
+              </label>
+              <label className="grid gap-1 text-sm font-medium">
+                随机度
+                <Input type="number" step="any" min={0} max={1} value={form.temperature} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, temperature: Number(event.target.value) })} />
+              </label>
+              <label className="grid gap-1 text-sm font-medium">
+                超时秒数
+                <Input type="number" min={5} max={120} value={form.timeoutSeconds} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, timeoutSeconds: Number(event.target.value) })} />
+              </label>
+            </div>
           </div>
 
           <div className="grid gap-3">
+            {form.providers.map((provider, index) => {
+              const models = modelOptions[provider.id] ?? [];
+              return (
+                <div key={provider.id} className="rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm font-medium text-slate-900">
+                      通道 {index + 1}
+                      {index === 0 ? <span className="ml-2 text-xs font-normal text-slate-500">主通道</span> : null}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={busy || testing || fetchingModels === provider.id || !provider.baseUrl.trim()}
+                        onClick={() => onFetchModels(index)}
+                      >
+                        {fetchingModels === provider.id ? "拉取中…" : "拉取模型"}
+                      </Button>
+                      {form.providers.length > 1 ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy || testing}
+                          onClick={() => onFormChange({ ...form, providers: form.providers.filter((_, removeIndex) => removeIndex !== index) })}
+                        >
+                          删除
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">
+                    <label className="grid gap-1 text-sm font-medium">
+                      备注
+                      <Input
+                        value={provider.label}
+                        placeholder="如 DeepSeek / 校园网关"
+                        disabled={busy || testing}
+                        onChange={(event) => onFormChange({ ...form, providers: form.providers.map((item, itemIndex) => itemIndex === index ? { ...item, label: event.target.value } : item) })}
+                      />
+                    </label>
+                    <label className="grid gap-1 text-sm font-medium">
+                      服务商标识
+                      <Input
+                        value={provider.provider}
+                        placeholder="openai_compatible"
+                        disabled={busy || testing}
+                        onChange={(event) => onFormChange({ ...form, providers: form.providers.map((item, itemIndex) => itemIndex === index ? { ...item, provider: event.target.value } : item) })}
+                      />
+                    </label>
+                    <label className="grid gap-1 text-sm font-medium md:col-span-2">
+                      接口地址
+                      <Input
+                        value={provider.baseUrl}
+                        placeholder="https://api.openai.com/v1"
+                        disabled={busy || testing}
+                        onChange={(event) => onFormChange({ ...form, providers: form.providers.map((item, itemIndex) => itemIndex === index ? { ...item, baseUrl: event.target.value } : item) })}
+                      />
+                    </label>
+                    <div className="grid gap-1 text-sm font-medium">
+                      <span>主模型</span>
+                      {models.length > 0 ? (
+                        <Select
+                          value={provider.model}
+                          disabled={busy || testing}
+                          onValueChange={(value) => onFormChange({ ...form, providers: form.providers.map((item, itemIndex) => itemIndex === index ? { ...item, model: value } : item) })}
+                        >
+                          <SelectTrigger className="w-full font-mono text-xs"><SelectValue placeholder="选择主模型" /></SelectTrigger>
+                          <SelectContent className="max-h-72">
+                            {(models.some((model) => model.id === provider.model) || !provider.model.trim()
+                              ? models
+                              : [{ id: provider.model, ownedBy: null }, ...models]
+                            ).map((model) => (
+                              <SelectItem key={model.id} value={model.id} className="font-mono text-xs">{model.id}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <Input
+                          value={provider.model}
+                          placeholder="gpt-4.1-mini"
+                          disabled={busy || testing}
+                          onChange={(event) => onFormChange({ ...form, providers: form.providers.map((item, itemIndex) => itemIndex === index ? { ...item, model: event.target.value } : item) })}
+                        />
+                      )}
+                      <span className="text-xs font-normal text-slate-500">
+                        {models.length > 0 ? "从拉取到的模型列表中选择。" : "先点上方的「拉取模型」获取列表，未拉取时可直接填写模型名。"}
+                      </span>
+                    </div>
+                    <label className="grid gap-1 text-sm font-medium">
+                      使用密钥
+                      <Select
+                        value={provider.keyIds[0] ?? ""}
+                        disabled={busy || testing}
+                        onValueChange={(value) => onFormChange({
+                          ...form,
+                          providers: form.providers.map((item, itemIndex) => itemIndex === index ? { ...item, keyIds: value ? [value] : [] } : item),
+                        })}
+                      >
+                        <SelectTrigger className="w-full"><SelectValue placeholder="全部密钥" /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="">全部密钥</SelectItem>
+                          {form.apiKeys.map((key) => (
+                            <SelectItem key={key.id} value={key.id}>{key.label.trim() || key.masked || key.id}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </label>
+                    <div className="grid gap-2 text-sm font-medium md:col-span-2">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span>备用模型</span>
+                        <span className="text-xs font-normal text-slate-500">主模型失败或限流时按顺序再试，最多 6 个。</span>
+                      </div>
+                      {provider.fallbackModels.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {provider.fallbackModels.map((model) => (
+                            <span key={model} className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white py-0.5 pl-2 pr-1 font-mono text-xs text-slate-700">
+                              {model}
+                              <button
+                                type="button"
+                                aria-label={`移除备用模型 ${model}`}
+                                disabled={busy || testing}
+                                className="rounded-full px-1 text-slate-400 transition hover:text-slate-700 disabled:opacity-50"
+                                onClick={() => onRemoveFallbackModel(index, model)}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-xs font-normal text-slate-500">还没有备用模型。</span>
+                      )}
+                      {models.length > 0 ? (
+                        <Select
+                          value=""
+                          disabled={busy || testing || provider.fallbackModels.length >= 6}
+                          onValueChange={(value) => onPickModel(index, value, "fallback")}
+                        >
+                          <SelectTrigger className="w-full sm:max-w-sm"><SelectValue placeholder="选择备用模型…" /></SelectTrigger>
+                          <SelectContent className="max-h-72">
+                            {models
+                              .filter((model) => model.id !== provider.model && !provider.fallbackModels.includes(model.id))
+                              .map((model) => (
+                                <SelectItem key={model.id} value={model.id} className="font-mono text-xs">{model.id}</SelectItem>
+                              ))}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <FallbackModelInput
+                          disabled={busy || testing || provider.fallbackModels.length >= 6}
+                          onAdd={(modelId) => onPickModel(index, modelId, "fallback")}
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            <div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy || testing || form.providers.length >= 4}
+                onClick={() => onFormChange({ ...form, providers: [...form.providers, emptyAiProviderForm()] })}
+              >
+                添加通道
+              </Button>
+              <span className="ml-2 text-xs text-slate-500">最多 4 个通道，按顺序降级。</span>
+            </div>
+          </div>
+
+          <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-sm font-medium text-slate-900">API 密钥</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  同一通道可挂多把密钥，失效或限流时自动换下一把。{settings.apiKeyConfigured ? "" : "当前还没有保存任何密钥。"}
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy || testing || form.apiKeys.length >= 6}
+                onClick={() => onFormChange({
+                  ...form,
+                  apiKeys: [...form.apiKeys, { id: `key_${Math.random().toString(36).slice(2, 8)}`, label: "", value: "", masked: "" }],
+                })}
+              >
+                添加密钥
+              </Button>
+            </div>
+            <div className="mt-3 grid gap-2">
+              {form.apiKeys.length === 0 ? (
+                <p className="text-xs text-slate-500">至少配置一把密钥才能调用 LLM。</p>
+              ) : null}
+              {form.apiKeys.map((key, index) => (
+                <div key={key.id} className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] md:items-end">
+                  <label className="grid gap-1 text-sm font-medium">
+                    备注
+                    <Input
+                      value={key.label}
+                      placeholder="如 主账号"
+                      disabled={busy || testing}
+                      onChange={(event) => onFormChange({ ...form, apiKeys: form.apiKeys.map((item, itemIndex) => itemIndex === index ? { ...item, label: event.target.value } : item) })}
+                    />
+                  </label>
+                  <label className="grid gap-1 text-sm font-medium">
+                    密钥
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={key.value}
+                      placeholder={key.masked ? `已保存 ${key.masked}，留空保持不变` : "sk-..."}
+                      disabled={busy || testing}
+                      onChange={(event) => onFormChange({ ...form, apiKeys: form.apiKeys.map((item, itemIndex) => itemIndex === index ? { ...item, value: event.target.value } : item) })}
+                    />
+                  </label>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy || testing}
+                    onClick={() => onFormChange({ ...form, apiKeys: form.apiKeys.filter((_, removeIndex) => removeIndex !== index) })}
+                  >
+                    删除
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid gap-3">
+            <AiReviewFeatureSettings form={form} busy={busy} testing={testing} onFormChange={onFormChange} />
             <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
               <div className="flex items-center justify-between gap-3">
                 <div>
@@ -2620,7 +3458,7 @@ function AdminAiSettingsPanel({
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <p className="text-sm font-medium text-slate-900">AI 语义收稿</p>
-                  <p className="text-xs text-slate-500">开启后，私聊可由 AI 自动判断投稿内容、匿名意图、分段和是否提交；关闭时仅保留 #投稿 等显式命令。</p>
+                  <p className="text-xs text-slate-500">开启后，私聊可由 AI 自动判断投稿内容、匿名意图、分段和是否提交；关闭时只按下面的对话投稿关键词响应。</p>
                 </div>
                 <Switch checked={form.privatePostAiEnabled} disabled={busy || testing} onCheckedChange={(checked) => onFormChange({ ...form, privatePostAiEnabled: checked })} aria-label="启用 AI 语义收稿" />
               </div>
@@ -2650,7 +3488,7 @@ function AdminAiSettingsPanel({
               </label>
             </div>
             <label className="grid gap-1 text-sm font-medium">
-              投稿触发关键词
+              投稿触发关键词（AI 语义收稿）
               <Textarea
                 className="min-h-24"
                 value={form.postTriggerKeywordsText}
@@ -2658,8 +3496,32 @@ function AdminAiSettingsPanel({
                 onChange={(event) => onFormChange({ ...form, postTriggerKeywordsText: event.target.value })}
                 placeholder="每行一个关键词，如 发帖、吐槽、表白"
               />
-              <span className="text-xs text-muted-foreground">发送 #关键词 即可开始对话投稿。默认 #投稿 始终生效。</span>
+              <span className="text-xs text-muted-foreground">仅开启 AI 语义收稿时使用，作为额外线索交给模型；不开启时请看下面的对话投稿关键词。</span>
             </label>
+
+            <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+              <div>
+                <p className="text-sm font-medium text-slate-900">对话投稿关键词</p>
+                <p className="text-xs text-slate-500">墙友私聊发这些词就能完成对应操作，不需要带 #。一组里多个词用逗号分隔；某组留空表示关闭该操作。</p>
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                {PRIVATE_POST_KEYWORD_FIELDS.map((field) => (
+                  <label key={field.key} className="grid gap-1 text-sm font-medium">
+                    {field.label}
+                    <Input
+                      value={form.privatePostKeywordsText[field.key]}
+                      disabled={busy || testing}
+                      onChange={(event) => onFormChange({
+                        ...form,
+                        privatePostKeywordsText: { ...form.privatePostKeywordsText, [field.key]: event.target.value },
+                      })}
+                      placeholder={field.placeholder}
+                    />
+                  </label>
+                ))}
+              </div>
+              <p className="mt-2 text-xs text-muted-foreground">「开始投稿」后面直接写正文即可，例如「表白 今天食堂的番茄炒蛋」；带 # 的旧写法仍然可用。</p>
+            </div>
           </div>
 
           {testResult ? (
@@ -2669,11 +3531,11 @@ function AdminAiSettingsPanel({
             </div>
           ) : null}
 
-          <div className="flex flex-wrap justify-end gap-2">
+          <SettingsSaveFooter hint="保存会同时应用 LLM 通道配置与下方启用的 AI 功能（含 AI 审核）。">
             {settings.apiKeyConfigured ? (
-              <Button type="button" variant="outline" disabled={busy || testing} onClick={() => onFormChange({ ...form, apiKey: "", clearApiKey: true })}>
+              <Button type="button" variant="outline" disabled={busy || testing} onClick={() => onFormChange({ ...form, apiKeys: [] })}>
                 <KeyRoundIcon data-icon="inline-start" />
-                清除密钥
+                清除全部密钥
               </Button>
             ) : null}
             <Button type="button" variant="outline" disabled={busy || testing} onClick={onTest}>
@@ -2684,7 +3546,7 @@ function AdminAiSettingsPanel({
               <SaveIcon data-icon="inline-start" />
               保存 LLM 设置
             </Button>
-          </div>
+          </SettingsSaveFooter>
         </form>
       </CardContent>
     </Card>
@@ -2853,9 +3715,12 @@ function OAuthPanel({
               <p className="text-xs text-slate-500">用于可选地加密/解密 `state` 参数（Base64，32 字节）。</p>
             </label>
           </div>
-          <Button className="mt-4 px-5 font-medium" disabled={busy} onClick={() => void onSaveSettings(settingsForm)}>
-            保存 OAuth 设置
-          </Button>
+          <SettingsSaveFooter hint="保存后立即生效。" className="mt-4">
+            <Button className="font-medium" disabled={busy} onClick={() => void onSaveSettings(settingsForm)}>
+              <SaveIcon data-icon="inline-start" />
+              保存 OAuth 设置
+            </Button>
+          </SettingsSaveFooter>
         </div>
 
         <div className="mt-4 flex items-center justify-between gap-3">
@@ -2998,25 +3863,29 @@ function BotsPanel({
   onDelete: (id: string) => void;
   onUpdateConfig: (
     botId: string,
-    patch: Partial<Pick<AdminBotAccount, "displayName" | "enabled" | "reviewGroupId" | "officialAppId" | "officialAppSecret" | "reviewNotificationEnabled" | "reviewQueueAutoReminderEnabled" | "reviewQueueReminderThresholdHours" | "autoFriendRequestApprovalEnabled" | "userMessageReply" | "userMessageReplyCooldownSeconds" | "reviewGroupMessageReply">>,
+    patch: BotConfigPatch,
   ) => void;
   onRetryFailedMessages: (botId: string) => void;
   onRefresh: () => void;
 }) {
-  const [guilds, setGuilds] = useState<OfficialQqGuildOption[]>([]);
-  const [channels, setChannels] = useState<OfficialQqChannelOption[]>([]);
+  const [guilds, setGuilds] = useState<QqGuildOption[]>([]);
+  const [channels, setChannels] = useState<QqChannelOption[]>([]);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
 
+  const official = form.platform === "official_qq";
+  const discoveryUrl = official ? "/api/admin/official-qq/discovery" : "/api/admin/personal-qq/discovery";
+  const credentialsReady = Boolean(form.appSecret.trim()) && (!official || Boolean(form.appId.trim()));
+
   async function loadGuilds() {
-    if (!form.appId.trim() || !form.appSecret.trim()) {
-      toast.error("请先填写 AppID 和 AppSecret。");
+    if (!credentialsReady) {
+      toast.error(official ? "请先填写 AppID 和 AppSecret。" : "请先填写 QQ 频道机器人 token。");
       return;
     }
     setDiscoveryBusy(true);
     try {
-      const result = await api<{ guilds: OfficialQqGuildOption[] }>("/api/admin/official-qq/discovery", {
+      const result = await api<{ guilds: QqGuildOption[] }>(discoveryUrl, {
         method: "POST",
-        body: JSON.stringify({ appId: form.appId.trim(), appSecret: form.appSecret.trim() }),
+        body: JSON.stringify(forumCredentials(form)),
       });
       setGuilds(result.guilds);
       setChannels([]);
@@ -3034,13 +3903,11 @@ function BotsPanel({
     setChannels([]);
     setDiscoveryBusy(true);
     try {
-      const result = await api<{ channels: OfficialQqChannelOption[] }>("/api/admin/official-qq/discovery", {
+      const result = await api<{ channels: QqChannelOption[] }>(discoveryUrl, {
         method: "POST",
-        body: JSON.stringify({ appId: form.appId.trim(), appSecret: form.appSecret.trim(), guildId }),
+        body: JSON.stringify({ ...forumCredentials(form), guildId }),
       });
-      const forumChannels = officialQqForumChannels(result.channels);
-      setChannels(forumChannels);
-      if (forumChannels.length === 0) toast.info("该 QQ 频道下没有可用于稿件推送的论坛子频道。");
+      setChannels(result.channels);
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : "获取子频道失败");
     } finally {
@@ -3073,13 +3940,18 @@ function BotsPanel({
             <div className="grid gap-3">
               <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
                 接入方式
-                <Select value={form.platform} onValueChange={(value) => onFormChange({ ...form, platform: value as BotForm["platform"] })}>
+                <Select value={form.platform} disabled={discoveryBusy} onValueChange={(value) => {
+                  setGuilds([]);
+                  setChannels([]);
+                  onFormChange({ ...form, platform: value as BotForm["platform"], appId: "", appSecret: "", guildId: "", channelId: "" });
+                }}>
                   <SelectTrigger className="bg-white">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="onebot">QQ 号</SelectItem>
-                    <SelectItem value="official_qq">QQ 官方机器人</SelectItem>
+                    <SelectItem value="onebot">QQ 空间机器人</SelectItem>
+                    <SelectItem value="personal_qq">QQ 频道机器人（个人授权）</SelectItem>
+                    <SelectItem value="official_qq">QQ 官方机器人（AppID）</SelectItem>
                   </SelectContent>
                 </Select>
               </label>
@@ -3095,22 +3967,47 @@ function BotsPanel({
                   </label>
                   <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
                     审核群号 <span className="font-normal text-slate-400">可选</span>
-                    <Input className="bg-white" value={form.reviewGroupId} onChange={(event) => onFormChange({ ...form, reviewGroupId: event.target.value.replace(/\D/g, "") })} />
+                    <Input
+                      className="bg-white"
+                      value={form.reviewGroupId}
+                      onChange={(event) => {
+                        const nextReviewGroupId = event.target.value.replace(/\D/g, "");
+                        // 转发群默认跟随审核群；管理员手动改过转发群后不再覆盖。
+                        const followsReviewGroup = !form.privateForwardGroupId || form.privateForwardGroupId === form.reviewGroupId;
+                        onFormChange({
+                          ...form,
+                          reviewGroupId: nextReviewGroupId,
+                          ...(followsReviewGroup ? { privateForwardGroupId: nextReviewGroupId } : {}),
+                        });
+                      }}
+                    />
+                  </label>
+                  <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
+                    私聊转发群号 <span className="font-normal text-slate-400">留空则不转发</span>
+                    <Input
+                      className="bg-white"
+                      value={form.privateForwardGroupId}
+                      placeholder={form.reviewGroupId ? `默认 ${form.reviewGroupId}（审核群）` : "留空则不转发私聊消息"}
+                      onChange={(event) => onFormChange({ ...form, privateForwardGroupId: event.target.value.replace(/\D/g, "") })}
+                    />
+                    <span className="text-[11px] font-normal text-slate-400">默认跟随上方审核群号；改成其他群号则只转发到该群，#回复 也改在该群使用；清空后不再转发。</span>
                   </label>
                 </>
               ) : (
                 <>
+                  {official ? (
+                    <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
+                      AppID
+                      <Input className="bg-white" value={form.appId} onChange={(event) => {
+                        setGuilds([]);
+                        setChannels([]);
+                        onFormChange({ ...form, appId: event.target.value.replace(/\D/g, ""), guildId: "", channelId: "" });
+                      }} />
+                    </label>
+                  ) : null}
                   <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
-                    AppID
-                    <Input className="bg-white" value={form.appId} onChange={(event) => {
-                      setGuilds([]);
-                      setChannels([]);
-                      onFormChange({ ...form, appId: event.target.value.replace(/\D/g, ""), guildId: "", channelId: "" });
-                    }} />
-                  </label>
-                  <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
-                    AppSecret
-                    <Input className="bg-white" type="password" value={form.appSecret} onChange={(event) => {
+                    {official ? "AppSecret" : "QQ 频道机器人 token"}
+                    <Input className="bg-white" type="password" value={form.appSecret} placeholder={official ? "QQ 官方机器人 AppSecret" : "connect.qq.com/ai 扫码产出的 bot: token"} onChange={(event) => {
                       setGuilds([]);
                       setChannels([]);
                       onFormChange({ ...form, appSecret: event.target.value, guildId: "", channelId: "" });
@@ -3126,7 +4023,7 @@ function BotsPanel({
                         <p className="text-xs font-semibold text-slate-700">选择 QQ 频道与论坛子频道</p>
                         <p className="mt-0.5 text-xs font-normal text-slate-500">自动读取 guild_id 和 channel_id；稿件将推送到所选论坛子频道。</p>
                       </div>
-                      <Button type="button" variant="outline" size="sm" disabled={discoveryBusy || !form.appId.trim() || !form.appSecret.trim()} onClick={() => void loadGuilds()}>
+                      <Button type="button" variant="outline" size="sm" disabled={discoveryBusy || !credentialsReady} onClick={() => void loadGuilds()}>
                         {discoveryBusy ? "读取中…" : "获取频道列表"}
                       </Button>
                     </div>
@@ -3148,7 +4045,7 @@ function BotsPanel({
                   </div>
                 </>
               )}
-              <Button className="font-medium" disabled={busy || !form.displayName.trim() || (form.platform === "onebot" ? !form.qqUin.trim() : !form.appId.trim() || !form.appSecret.trim() || !form.channelId.trim())} onClick={onAdd}>
+              <Button className="font-medium" disabled={busy || !form.displayName.trim() || (form.platform === "onebot" ? !form.qqUin.trim() : !credentialsReady || !form.guildId.trim() || !form.channelId.trim())} onClick={onAdd}>
                 <PlusIcon data-icon="inline-start" />
                 添加
               </Button>
@@ -3175,17 +4072,17 @@ function BotsPanel({
                   <div className="min-w-0">
                     <div className="mt-0.5 flex flex-wrap items-center gap-2">
                       <p className="truncate text-base font-semibold text-slate-950">{bot.displayName}</p>
-                      <Badge className={`rounded-full shadow-none ${bot.platform === "official_qq" || bot.connection.status === "online" || bot.connection.online ? "bg-green-50 text-green-800 ring-1 ring-green-200" : bot.connection.status === "reconnecting" ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200" : "bg-slate-100 text-slate-500"}`}>
-                        {bot.platform === "official_qq" ? (bot.enabled ? "在线" : "停用") : bot.connection.status === "reconnecting" ? "重连宽限" : bot.connection.status === "offline" && bot.activeIncidents.some((incident) => incident.kind === "onebot_connection") ? "离线告警" : !bot.connection.online ? "未连接" : "在线"}
+                      <Badge className={`rounded-full shadow-none ${bot.connection.status === "online" || bot.connection.online ? "bg-green-50 text-green-800 ring-1 ring-green-200" : bot.connection.status === "reconnecting" ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200" : "bg-slate-100 text-slate-500"}`}>
+                        {isQqForumPlatform(bot.platform) ? (bot.enabled ? "在线" : "停用") : bot.connection.status === "reconnecting" ? "重连宽限" : bot.connection.status === "offline" && bot.activeIncidents.some((incident) => incident.kind === "onebot_connection") ? "离线告警" : !bot.connection.online ? "未连接" : "在线"}
                       </Badge>
                       {bot.activeIncidents.some((incident) => incident.kind === "qzone_session") ? <Badge className="rounded-full bg-red-50 text-red-700 ring-1 ring-red-200 shadow-none">空间登录态不可用</Badge> : null}
                       {!bot.enabled ? <Badge className="rounded-full bg-red-50 text-red-700 ring-1 ring-red-200 shadow-none">停用</Badge> : null}
                     </div>
                     <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-sm text-slate-600">
-                      {bot.platform === "official_qq" ? (
+                      {isQqForumPlatform(bot.platform) ? (
                         <>
-                          <span><span className="mr-1 text-xs font-semibold text-slate-400">AppID</span><span className="font-semibold">{bot.officialAppId ?? bot.qqUin}</span></span>
-                          <span><span className="mr-1 text-xs font-semibold text-slate-400">频道 ID</span><span className="font-semibold">{bot.reviewGroupId ?? "未设置"}</span></span>
+                          <span><span className="mr-1 text-xs font-semibold text-slate-400">{bot.platform === "official_qq" ? "AppID" : "guild_id"}</span><span className="font-semibold">{bot.qqUin}</span></span>
+                          <span><span className="mr-1 text-xs font-semibold text-slate-400">channel_id</span><span className="font-semibold">{bot.reviewGroupId ?? "未设置"}</span></span>
                         </>
                       ) : (
                         <>
@@ -3305,17 +4202,17 @@ function BotSetupGuide() {
     {
       icon: BotIcon,
       title: "选择接入方式",
-      detail: "QQ 号使用 NapCat / OneBot；QQ 官方机器人填写 AppID、AppSecret 后可直接读取已加入的 QQ 频道和子频道。",
+      detail: "QQ 空间机器人使用 NapCat / OneBot；QQ 频道机器人填写 connect.qq.com MCP token 后可直接读取已加入的 QQ 频道和子频道。",
     },
     {
       icon: RadioTowerIcon,
       title: "完成连接",
-      detail: "QQ 号复制 OneBot URL 到 NapCat；官方机器人使用 AppID、AppSecret 调用 QQ OpenAPI。",
+      detail: "QQ 空间机器人复制 OneBot URL 到 NapCat；QQ 频道机器人使用 QQ 互联 MCP 网关（HTTP 直连）发帖。",
     },
     {
       icon: MessageSquareTextIcon,
       title: "确认消息流",
-      detail: "官方机器人可在后台直接读取已加入的 QQ 频道，并选择对应子频道。",
+      detail: "QQ 频道机器人在后台直接读取已加入的 QQ 频道，并选择对应论坛子频道。",
     },
   ];
 
@@ -3353,12 +4250,16 @@ function BotConfigEditor({
 }: {
   bot: AdminBotAccount;
   busy: boolean;
-  onSave: (patch: Partial<Pick<AdminBotAccount, "displayName" | "enabled" | "reviewGroupId" | "officialAppId" | "officialAppSecret" | "reviewNotificationEnabled" | "reviewQueueAutoReminderEnabled" | "reviewQueueReminderAtAll" | "reviewQueueReminderThresholdHours" | "autoFriendRequestApprovalEnabled" | "userMessageReply" | "userMessageReplyCooldownSeconds" | "reviewGroupMessageReply">>) => void;
+  onSave: (patch: BotConfigPatch) => void;
 }) {
   const [displayName, setDisplayName] = useState(bot.displayName);
   const [reviewGroupId, setReviewGroupId] = useState(bot.reviewGroupId ?? "");
+  const [privateForwardGroupId, setPrivateForwardGroupId] = useState(bot.privateForwardGroupId ?? "");
+  const official = bot.platform === "official_qq";
+  const isForum = isQqForumPlatform(bot.platform);
+  const forumPath = official ? "official-qq" : "personal-qq";
   const [officialAppId, setOfficialAppId] = useState(bot.officialAppId ?? "");
-  const [officialAppSecret, setOfficialAppSecret] = useState("");
+  const [channelSecret, setChannelSecret] = useState("");
   const [userMessageReply, setUserMessageReply] = useState(bot.userMessageReply);
   const [userMessageReplyCooldownSeconds, setUserMessageReplyCooldownSeconds] = useState(String(bot.userMessageReplyCooldownSeconds));
   const [reviewGroupMessageReply, setReviewGroupMessageReply] = useState(bot.reviewGroupMessageReply);
@@ -3368,16 +4269,17 @@ function BotConfigEditor({
   const [reviewQueueReminderAtAll, setReviewQueueReminderAtAll] = useState(bot.reviewQueueReminderAtAll);
   const [autoFriendRequestApprovalEnabled, setAutoFriendRequestApprovalEnabled] = useState(bot.autoFriendRequestApprovalEnabled);
   const [enabled, setEnabled] = useState(bot.enabled);
-  const [officialGuilds, setOfficialGuilds] = useState<OfficialQqGuildOption[]>([]);
-  const [officialChannels, setOfficialChannels] = useState<OfficialQqChannelOption[]>([]);
+  const [officialGuilds, setOfficialGuilds] = useState<QqGuildOption[]>([]);
+  const [officialChannels, setOfficialChannels] = useState<QqChannelOption[]>([]);
   const [officialGuildId, setOfficialGuildId] = useState("");
   const [officialDiscoveryBusy, setOfficialDiscoveryBusy] = useState(false);
 
   useEffect(() => {
     setDisplayName(bot.displayName);
     setReviewGroupId(bot.reviewGroupId ?? "");
+    setPrivateForwardGroupId(bot.privateForwardGroupId ?? "");
     setOfficialAppId(bot.officialAppId ?? "");
-    setOfficialAppSecret("");
+    setChannelSecret("");
     setUserMessageReply(bot.userMessageReply);
     setUserMessageReplyCooldownSeconds(String(bot.userMessageReplyCooldownSeconds));
     setReviewGroupMessageReply(bot.reviewGroupMessageReply);
@@ -3387,20 +4289,21 @@ function BotConfigEditor({
     setReviewQueueReminderAtAll(bot.reviewQueueReminderAtAll);
     setAutoFriendRequestApprovalEnabled(bot.autoFriendRequestApprovalEnabled);
     setEnabled(bot.enabled);
-  }, [bot.displayName, bot.reviewGroupId, bot.officialAppId, bot.userMessageReply, bot.userMessageReplyCooldownSeconds, bot.reviewGroupMessageReply, bot.reviewNotificationEnabled, bot.reviewQueueAutoReminderEnabled, bot.reviewQueueReminderThresholdHours, bot.reviewQueueReminderAtAll, bot.autoFriendRequestApprovalEnabled, bot.enabled]);
+  }, [bot.displayName, bot.officialAppId, bot.reviewGroupId, bot.privateForwardGroupId, bot.userMessageReply, bot.userMessageReplyCooldownSeconds, bot.reviewGroupMessageReply, bot.reviewNotificationEnabled, bot.reviewQueueAutoReminderEnabled, bot.reviewQueueReminderThresholdHours, bot.reviewQueueReminderAtAll, bot.autoFriendRequestApprovalEnabled, bot.enabled]);
 
   const trimmedDisplayName = displayName.trim();
   const trimmedReviewGroupId = reviewGroupId.trim();
-  const trimmedOfficialAppId = officialAppId.trim();
-  const trimmedOfficialAppSecret = officialAppSecret.trim();
+  const trimmedPrivateForwardGroupId = privateForwardGroupId.trim();
+  const trimmedChannelSecret = channelSecret.trim();
   const trimmedUserMessageReply = userMessageReply.trim();
   const trimmedReviewGroupMessageReply = reviewGroupMessageReply.trim();
   const normalizedCooldownSeconds = Math.max(0, Number(userMessageReplyCooldownSeconds || 0));
   const normalizedReviewQueueReminderThresholdHours = Math.min(168, Math.max(1, Number(reviewQueueReminderThresholdHours || 6)));
   const changed = trimmedDisplayName !== bot.displayName
     || trimmedReviewGroupId !== (bot.reviewGroupId ?? "")
-    || (bot.platform === "official_qq" && trimmedOfficialAppId !== (bot.officialAppId ?? ""))
-    || (bot.platform === "official_qq" && Boolean(trimmedOfficialAppSecret))
+    || (bot.platform === "onebot" && trimmedPrivateForwardGroupId !== (bot.privateForwardGroupId ?? ""))
+    || (official && officialAppId !== (bot.officialAppId ?? ""))
+    || (isForum && Boolean(trimmedChannelSecret))
     || (bot.platform === "onebot" && trimmedUserMessageReply !== bot.userMessageReply)
     || (bot.platform === "onebot" && normalizedCooldownSeconds !== bot.userMessageReplyCooldownSeconds)
     || (bot.platform === "onebot" && trimmedReviewGroupMessageReply !== bot.reviewGroupMessageReply)
@@ -3410,15 +4313,23 @@ function BotConfigEditor({
     || (bot.platform === "onebot" && normalizedReviewQueueReminderThresholdHours !== bot.reviewQueueReminderThresholdHours)
     || (bot.platform === "onebot" && autoFriendRequestApprovalEnabled !== bot.autoFriendRequestApprovalEnabled)
     || enabled !== bot.enabled;
-  const canSave = !busy && Boolean(trimmedDisplayName) && (bot.platform === "official_qq" ? Boolean(trimmedOfficialAppId) && Boolean(trimmedReviewGroupId) : Boolean(trimmedUserMessageReply) && Boolean(trimmedReviewGroupMessageReply)) && changed;
+  const configValid = isForum
+    ? Boolean(trimmedReviewGroupId) && (!official || Boolean(officialAppId))
+    : Boolean(trimmedUserMessageReply) && Boolean(trimmedReviewGroupMessageReply);
+  const canSave = !busy && Boolean(trimmedDisplayName) && configValid && changed;
 
   function saveConfig() {
-    if (bot.platform === "official_qq") {
+    if (isForum) {
+      const credentials = official
+        ? { officialAppId, ...(trimmedChannelSecret ? { officialAppSecret: trimmedChannelSecret } : {}) }
+        : {
+            ...(officialGuildId ? { guildId: officialGuildId } : {}),
+            ...(trimmedChannelSecret ? { personalQqToken: trimmedChannelSecret } : {}),
+          };
       onSave({
         displayName: trimmedDisplayName,
-        reviewGroupId: trimmedReviewGroupId || null,
-        officialAppId: trimmedOfficialAppId,
-        ...(trimmedOfficialAppSecret ? { officialAppSecret: trimmedOfficialAppSecret } : {}),
+        reviewGroupId: trimmedReviewGroupId,
+        ...credentials,
         enabled,
       });
       return;
@@ -3426,6 +4337,9 @@ function BotConfigEditor({
     onSave({
       displayName: trimmedDisplayName,
       reviewGroupId: trimmedReviewGroupId || null,
+      ...(trimmedPrivateForwardGroupId === (bot.privateForwardGroupId ?? "")
+        ? {}
+        : { privateForwardGroupId: trimmedPrivateForwardGroupId || null }),
       userMessageReply: trimmedUserMessageReply,
       userMessageReplyCooldownSeconds: normalizedCooldownSeconds,
       reviewGroupMessageReply: trimmedReviewGroupMessageReply,
@@ -3438,10 +4352,10 @@ function BotConfigEditor({
     });
   }
 
-  async function loadExistingOfficialGuilds() {
+  async function loadExistingQqGuilds() {
     setOfficialDiscoveryBusy(true);
     try {
-      const result = await api<{ guilds: OfficialQqGuildOption[] }>(`/api/admin/bots/${bot.id}/official-qq/guilds`);
+      const result = await api<{ guilds: QqGuildOption[] }>(`/api/admin/bots/${bot.id}/${forumPath}/guilds`);
       setOfficialGuilds(result.guilds);
       setOfficialChannels([]);
       setOfficialGuildId("");
@@ -3453,15 +4367,14 @@ function BotConfigEditor({
     }
   }
 
-  async function loadExistingOfficialChannels(guildId: string) {
+  async function loadExistingQqChannels(guildId: string) {
     setOfficialGuildId(guildId);
+    setReviewGroupId("");
     setOfficialChannels([]);
     setOfficialDiscoveryBusy(true);
     try {
-      const result = await api<{ channels: OfficialQqChannelOption[] }>(`/api/admin/bots/${bot.id}/official-qq/channels?guildId=${encodeURIComponent(guildId)}`);
-      const forumChannels = officialQqForumChannels(result.channels);
-      setOfficialChannels(forumChannels);
-      if (forumChannels.length === 0) toast.info("该 QQ 频道下没有可用于稿件推送的论坛子频道。");
+      const result = await api<{ channels: QqChannelOption[] }>(`/api/admin/bots/${bot.id}/${forumPath}/channels?guildId=${encodeURIComponent(guildId)}`);
+      setOfficialChannels(result.channels);
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : "获取子频道失败");
     } finally {
@@ -3475,21 +4388,23 @@ function BotConfigEditor({
         <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 [&::-webkit-details-marker]:hidden">
           <div>
             <p className="text-sm font-semibold text-slate-800">基础设置</p>
-            <p className="mt-0.5 text-xs font-semibold text-slate-500">{bot.platform === "official_qq" ? "显示名、稿件推送论坛子频道、凭证和启用状态。" : "显示名、审核群、启用状态。"}</p>
+            <p className="mt-0.5 text-xs font-semibold text-slate-500">{isForum ? "显示名、稿件推送论坛子频道、凭证和启用状态。" : "显示名、审核群、启用状态。"}</p>
           </div>
           <Badge variant={changed ? "secondary" : "outline"}>{changed ? "有改动" : "设置"}</Badge>
         </summary>
         <div className="grid gap-3 border-t border-slate-200 p-3">
           <div className="grid gap-3">
-            {bot.platform === "official_qq" ? (
+            {isForum ? (
               <>
+                {official ? (
+                  <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
+                    AppID
+                    <Input className="bg-white" value={officialAppId} onChange={(event) => setOfficialAppId(event.target.value.replace(/\D/g, ""))} />
+                  </label>
+                ) : null}
                 <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
-                  AppID
-                  <Input className="bg-white" value={officialAppId} onChange={(event) => setOfficialAppId(event.target.value.replace(/\D/g, ""))} />
-                </label>
-                <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
-                  AppSecret <span className="font-normal text-slate-400">留空则不修改</span>
-                  <Input className="bg-white" type="password" value={officialAppSecret} onChange={(event) => setOfficialAppSecret(event.target.value)} placeholder={bot.officialAppSecretConfigured ? "已配置，输入新值可替换" : "未配置"} />
+                  {official ? "AppSecret" : "QQ 频道机器人 token"} <span className="font-normal text-slate-400">留空则不修改</span>
+                  <Input className="bg-white" type="password" value={channelSecret} onChange={(event) => setChannelSecret(event.target.value)} placeholder={(official ? bot.officialAppSecretConfigured : bot.personalQqTokenConfigured) ? "已配置，输入新值可替换" : "未配置"} />
                 </label>
                 <div className="grid gap-2 rounded-md border border-sky-100 bg-sky-50/50 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3497,11 +4412,11 @@ function BotConfigEditor({
                       <p className="text-xs font-semibold text-slate-700">稿件推送论坛子频道</p>
                       <p className="mt-0.5 text-xs font-normal text-slate-500">当前 channel_id：{reviewGroupId || "未设置"}</p>
                     </div>
-                    <Button type="button" variant="outline" size="sm" disabled={officialDiscoveryBusy} onClick={() => void loadExistingOfficialGuilds()}>
+                    <Button type="button" variant="outline" size="sm" disabled={officialDiscoveryBusy} onClick={() => void loadExistingQqGuilds()}>
                       {officialDiscoveryBusy ? "读取中…" : "重新获取频道"}
                     </Button>
                   </div>
-                  <Select value={officialGuildId} onValueChange={(value) => void loadExistingOfficialChannels(value)} disabled={officialGuilds.length === 0 || officialDiscoveryBusy}>
+                  <Select value={officialGuildId} onValueChange={(value) => void loadExistingQqChannels(value)} disabled={officialGuilds.length === 0 || officialDiscoveryBusy}>
                     <SelectTrigger className="bg-white"><SelectValue placeholder="选择 QQ 频道（guild_id）" /></SelectTrigger>
                     <SelectContent>{officialGuilds.map((guild) => <SelectItem key={guild.id} value={guild.id}>{guild.name} · {guild.id}</SelectItem>)}</SelectContent>
                   </Select>
@@ -3520,6 +4435,16 @@ function BotConfigEditor({
                 <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
                   审核群号 <span className="font-normal text-slate-400">可留空</span>
                   <Input className="bg-white" value={reviewGroupId} onChange={(event) => setReviewGroupId(event.target.value.replace(/\D/g, ""))} />
+                </label>
+                <label className="grid gap-1.5 text-xs font-semibold text-slate-500">
+                  私聊转发群号 <span className="font-normal text-slate-400">留空则不转发</span>
+                  <Input
+                    className="bg-white"
+                    value={privateForwardGroupId}
+                    placeholder={reviewGroupId ? `默认 ${reviewGroupId}（审核群）` : "留空则不转发私聊消息"}
+                    onChange={(event) => setPrivateForwardGroupId(event.target.value.replace(/\D/g, ""))}
+                  />
+                  <span className="text-[11px] font-normal text-slate-400">用户私聊消息 1 分钟合并转发到这个群；默认沿用审核群，填其他群号则只转发到该群，清空后不再转发。转发到其他群时 #回复 也在该群使用，审核群不再显示该指令。</span>
                 </label>
               </>
             )}
@@ -3574,11 +4499,6 @@ function BotConfigEditor({
               </>
             ) : null}
           </div>
-          <div className="flex justify-end">
-            <Button variant="outline" size="sm" disabled={!canSave} onClick={saveConfig}>
-              保存基础设置
-            </Button>
-          </div>
         </div>
       </details>
 
@@ -3629,13 +4549,16 @@ function BotConfigEditor({
 
             />
             <p className="mt-1 text-xs font-semibold text-slate-400">秒内不重复回复；填 0 表示不限速。</p>
-            <Button className="mt-3 w-full" variant="outline" size="sm" disabled={!canSave} onClick={saveConfig}>
-              保存自动回复
-            </Button>
           </div>
         </div>
       </details>
       ) : null}
+      <SettingsSaveFooter hint="基础设置、审核通知与自动回复会一起保存。" className="mt-2">
+        <Button className="font-medium" disabled={!canSave} onClick={saveConfig}>
+          <SaveIcon data-icon="inline-start" />
+          保存机器人设置
+        </Button>
+      </SettingsSaveFooter>
     </div>
   );
 }
@@ -3669,14 +4592,15 @@ function BotPublishTemplateEditor({ bot, qzoneBots = [], busy, onSave }: { bot: 
     onSave(template);
   }
 
+  const isForum = isQqForumPlatform(bot.platform);
   const previewParts = [];
   if (template.customText.trim()) previewParts.push(template.customText.trim());
   if (template.includePostId) previewParts.push("#12");
-  if (template.includeAuthorMention) previewParts.push(bot.platform === "official_qq" ? "10000" : "@{uin:10000,nick:,who:1}");
+  if (template.includeAuthorMention) previewParts.push(isForum ? "10000" : "@{uin:10000,nick:,who:1}");
   const preview = [
     previewParts.join(" ").trim(),
     ...(template.includeLinks ? ["https://example.com/activity"] : []),
-    ...(bot.platform === "official_qq" && template.includeQZoneLink ? ["https://user.qzone.qq.com/123456789/mood/example_tid"] : []),
+    ...(isForum && template.includeQZoneLink ? ["https://user.qzone.qq.com/123456789/mood/example_tid"] : []),
     template.suffixText.trim(),
   ]
     .filter(Boolean)
@@ -3686,7 +4610,7 @@ function BotPublishTemplateEditor({ bot, qzoneBots = [], busy, onSave }: { bot: 
     <details className="mt-2 rounded-md border border-slate-200 bg-slate-50">
       <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 [&::-webkit-details-marker]:hidden">
         <div>
-          <p className="text-sm font-semibold text-slate-800">{bot.platform === "official_qq" ? "频道帖子配文模板" : "说说配文模板"}</p>
+          <p className="text-sm font-semibold text-slate-800">{isForum ? "频道帖子配文模板" : "说说配文模板"}</p>
           <p className="mt-0.5 text-xs font-semibold text-slate-500">正文在渲染图里，这里只改发布配文。</p>
         </div>
         <Badge variant={dirty ? "secondary" : "outline"}>{dirty ? "有改动" : "低频"}</Badge>
@@ -3705,7 +4629,7 @@ function BotPublishTemplateEditor({ bot, qzoneBots = [], busy, onSave }: { bot: 
               className="mt-1 min-h-20 resize-y bg-white text-sm"
               value={template.customText}
               onChange={(event) => updateTemplate({ customText: event.target.value })}
-              placeholder={bot.platform === "official_qq" ? "会显示在稿件编号和投稿人 QQ 之前" : "会显示在稿件编号和 @ 用户之前"}
+              placeholder={isForum ? "会显示在稿件编号和投稿人 QQ 之前" : "会显示在稿件编号和 @ 用户之前"}
             />
           </label>
           <label className="text-xs font-semibold text-slate-500">
@@ -3725,14 +4649,14 @@ function BotPublishTemplateEditor({ bot, qzoneBots = [], busy, onSave }: { bot: 
           </label>
           <label className="inline-flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2 py-2">
             <input type="checkbox" checked={template.includeAuthorMention} onChange={(event) => updateTemplate({ includeAuthorMention: event.target.checked })} />
-            {bot.platform === "official_qq" ? "非匿名时显示投稿人 QQ" : "非匿名时 @ 用户"}
+            {isForum ? "非匿名时显示投稿人 QQ" : "非匿名时 @ 用户"}
           </label>
           <label className="inline-flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2 py-2">
             <input type="checkbox" checked={template.includeLinks} onChange={(event) => updateTemplate({ includeLinks: event.target.checked })} />
-            {bot.platform === "official_qq" ? "附上正文中的链接" : "提取正文链接"}
+            {isForum ? "附上正文中的链接" : "提取正文链接"}
           </label>
         </div>
-        {bot.platform === "official_qq" ? (
+        {isForum ? (
           <div className="mt-2 grid gap-2 rounded-md border border-sky-100 bg-sky-50 p-2 text-xs font-semibold text-sky-800 md:grid-cols-[minmax(0,1fr)_minmax(180px,260px)] md:items-center">
             <label className="inline-flex items-center gap-2">
               <input type="checkbox" checked={template.includeQZoneLink} onChange={(event) => updateTemplate({ includeQZoneLink: event.target.checked })} />
@@ -3821,7 +4745,7 @@ function PublishPanel({
   onSaveTemplate: (botId: string, template: PublishTextTemplate) => void;
 }) {
   const attemptGroups = groupPublishAttempts(attempts);
-  const publishBots = bots.filter((bot) => bot.platform === "onebot" || bot.platform === "official_qq");
+  const publishBots = bots.filter((bot) => bot.platform === "onebot" || isQqForumPlatform(bot.platform));
 
   return (
     <Card className="rounded-md border-slate-200 bg-white shadow-none">
@@ -3837,7 +4761,7 @@ function PublishPanel({
               <SelectContent>
                 <SelectItem value="none">选择机器人</SelectItem>
                 {publishBots.map((bot) => (
-                  <SelectItem key={bot.id} value={bot.id}>{bot.displayName} · {bot.platform === "official_qq" ? `QQ 频道 ${bot.reviewGroupId ?? "未设置"}` : `QQ ${bot.qqUin}`}</SelectItem>
+                  <SelectItem key={bot.id} value={bot.id}>{bot.displayName} · {isQqForumPlatform(bot.platform) ? `QQ 频道 ${bot.reviewGroupId ?? "未设置"}` : `QQ ${bot.qqUin}`}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -3876,7 +4800,7 @@ function PublishPanel({
             <EmptyCard title="还没有发布目标，添加后审核通过的稿件会自动进入发布队列" />
           ) : (
             targets.map((target) => {
-              const isOfficialQqTarget = target.botAccount.platform === "official_qq" || target.type === "qq_channel_forum";
+              const isForumTarget = isQqForumPlatform(target.botAccount.platform) || target.type === "qq_channel_forum";
               return (
               <details key={target.id} className="product-row-card group overflow-hidden p-0">
                 <summary className="flex cursor-pointer list-none flex-wrap items-start justify-between gap-3 p-3 [&::-webkit-details-marker]:hidden">
@@ -3885,30 +4809,30 @@ function PublishPanel({
                       <p className="font-semibold">{target.displayName}</p>
                       <Badge className={`rounded-full shadow-none ${target.required ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200" : "bg-slate-100 text-slate-600"}`}>{target.required ? "必需" : "可选"}</Badge>
                       <Badge className={`rounded-full shadow-none ${target.botAccount.enabled ? "bg-green-50 text-green-800 ring-1 ring-green-200" : "bg-slate-100 text-slate-500"}`}>{target.botAccount.enabled ? "机器人启用" : "机器人停用"}</Badge>
-                      {isOfficialQqTarget ? (
+                      {isForumTarget ? (
                         <Badge className="rounded-full bg-sky-50 text-sky-700 ring-1 ring-sky-200 shadow-none">无需登录态</Badge>
                       ) : (
                         <Badge className={`rounded-full shadow-none ${sessionStatusBadgeClass(target.botAccount.qzoneSession?.status ?? "unchecked")}`}>登录态 {sessionStatusLabel(target.botAccount.qzoneSession?.status ?? "unchecked")}</Badge>
                       )}
                     </div>
                     <p className="mt-1 text-xs text-slate-500">
-                      {target.botAccount.displayName} · {isOfficialQqTarget ? "官方机器人" : `QQ ${target.botAccount.qqUin}`}
+                      {target.botAccount.displayName} · {isForumTarget ? "QQ 频道机器人" : `QQ ${target.botAccount.qqUin}`}
                     </p>
                     <p className="mt-1 text-xs font-semibold text-slate-500">
-                      {isOfficialQqTarget ? "发布到 QQ 频道论坛，不需要 QZone 登录态。" : `最近检测：${target.botAccount.qzoneSession?.checkedAt ? formatDateTime(target.botAccount.qzoneSession.checkedAt) : "未检测"}`}
+                      {isForumTarget ? "发布到 QQ 频道论坛，不需要 QZone 登录态。" : `最近检测：${target.botAccount.qzoneSession?.checkedAt ? formatDateTime(target.botAccount.qzoneSession.checkedAt) : "未检测"}`}
                     </p>
                   </div>
                   <span className="rounded-md border border-slate-200 px-2 py-1 text-xs font-bold text-slate-500 group-open:bg-slate-100">详情</span>
                 </summary>
                 <div className="border-t border-slate-100 bg-slate-50/70 p-3">
                 <div className="grid gap-2 text-xs font-semibold text-slate-600 md:grid-cols-4">
-                  {isOfficialQqTarget ? (
+                  {isForumTarget ? (
                     <>
                       <InfoPill label="发布方式" value="QQ 频道论坛" />
                       <InfoPill label="登录态" value="无需登录" />
                       <InfoPill label="风控间隔" value={`${target.publishDelaySeconds}s`} />
-                      <InfoPill label="认证方式" value="AppID / AppSecret" />
-                      <p className="rounded-md border border-sky-100 bg-sky-50 px-2 py-1.5 text-sky-700 md:col-span-4">官方机器人发布走 QQ OpenAPI，不使用 QZone cookies，也不需要扫码或协议登录；发帖任务仍会按风控间隔排队。</p>
+                      <InfoPill label="认证方式" value="QQ 互联 MCP Token" />
+                      <p className="rounded-md border border-sky-100 bg-sky-50 px-2 py-1.5 text-sky-700 md:col-span-4">QQ 频道机器人通过 QQ 互联 MCP 网关（HTTP 直连）发布，无需 QZone cookies 或协议登录；发帖任务仍会按风控间隔排队。</p>
                     </>
                   ) : (
                     <>
@@ -3927,7 +4851,7 @@ function PublishPanel({
                   <Button variant="outline" size="sm" onClick={() => onPatchTarget(target, { required: !target.required })}>
                     {target.required ? "改为可选" : "设为必需"}
                   </Button>
-                  {isOfficialQqTarget ? null : (
+                  {isForumTarget ? null : (
                     <>
                       <Button variant="outline" size="sm" onClick={() => onPatchTarget(target, { qzoneRefreshMode: target.qzoneRefreshMode === "qr" ? "protocol" : "qr" })}>
                         切换登录模式
@@ -4088,14 +5012,14 @@ function PublishTargetConfigEditor({
     setQzoneRefreshMode(target.qzoneRefreshMode);
   }, [target.displayName, target.enabled, target.required, target.publishDelaySeconds, target.qzoneRefreshMode]);
 
-  const isOfficialQqTarget = target.botAccount.platform === "official_qq" || target.type === "qq_channel_forum";
+  const isForumTarget = isQqForumPlatform(target.botAccount.platform) || target.type === "qq_channel_forum";
   const normalizedDelay = Math.max(Number(publishDelaySeconds || DEFAULT_PUBLISH_INTERVAL_SECONDS), 0);
   const normalizedName = displayName.trim();
   const changed = normalizedName !== target.displayName
     || enabled !== target.enabled
     || required !== target.required
     || normalizedDelay !== target.publishDelaySeconds
-    || (!isOfficialQqTarget && qzoneRefreshMode !== target.qzoneRefreshMode);
+    || (!isForumTarget && qzoneRefreshMode !== target.qzoneRefreshMode);
 
   function saveConfig() {
     onSave({
@@ -4103,7 +5027,7 @@ function PublishTargetConfigEditor({
       enabled,
       required,
       publishDelaySeconds: normalizedDelay,
-      ...(isOfficialQqTarget ? {} : { qzoneRefreshMode }),
+      ...(isForumTarget ? {} : { qzoneRefreshMode }),
     });
   }
 
@@ -4112,7 +5036,7 @@ function PublishTargetConfigEditor({
       <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 [&::-webkit-details-marker]:hidden">
         <div>
           <p className="text-sm font-semibold text-slate-800">目标设置</p>
-          <p className="mt-0.5 text-xs font-semibold text-slate-500">{isOfficialQqTarget ? "名称、启用状态、风控间隔和必发策略。官方机器人发布无需登录态。" : "名称、启用状态、风控间隔、登录方式。"}</p>
+          <p className="mt-0.5 text-xs font-semibold text-slate-500">{isForumTarget ? "名称、启用状态、风控间隔和必发策略。QQ 频道机器人发布无需登录态。" : "名称、启用状态、风控间隔、登录方式。"}</p>
         </div>
         <Badge variant={changed ? "secondary" : "outline"}>{changed ? "有改动" : "设置"}</Badge>
       </summary>
@@ -4129,7 +5053,7 @@ function PublishTargetConfigEditor({
             保存目标设置
           </Button>
         </div>
-        <div className={`mt-3 grid gap-2 ${isOfficialQqTarget ? "md:grid-cols-[minmax(180px,1fr)_150px]" : "md:grid-cols-[minmax(180px,1fr)_150px_180px]"}`}>
+        <div className={`mt-3 grid gap-2 ${isForumTarget ? "md:grid-cols-[minmax(180px,1fr)_150px]" : "md:grid-cols-[minmax(180px,1fr)_150px_180px]"}`}>
           <Input className="bg-white" placeholder="发布目标名称" value={displayName} onChange={(event) => setDisplayName(event.target.value)} />
           <Input
             className="bg-white"
@@ -4138,7 +5062,7 @@ function PublishTargetConfigEditor({
             value={publishDelaySeconds}
             onChange={(event) => setPublishDelaySeconds(event.target.value.replace(/\D/g, ""))}
           />
-          {isOfficialQqTarget ? null : (
+          {isForumTarget ? null : (
             <Select value={qzoneRefreshMode} onValueChange={(value) => setQzoneRefreshMode(value as "protocol" | "qr")}>
               <SelectTrigger className="h-10 w-full bg-white font-bold"><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -4164,9 +5088,9 @@ function PublishTargetConfigEditor({
 }
 
 function PublishAttemptDetail({ attempt, onRetry }: { attempt: PublishAttemptItem; onRetry: (id: string) => void }) {
-  const isOfficialQq = attempt.platform === "official_qq" || attempt.publishTarget.botAccount.platform === "official_qq";
-  const botIdentity = isOfficialQq
-    ? `AppID ${attempt.publishTarget.botAccount.officialAppId ?? attempt.publishTarget.botAccount.qqUin}`
+  const isForum = isQqForumPlatform(attempt.platform) || isQqForumPlatform(attempt.publishTarget.botAccount.platform);
+  const botIdentity = isForum
+    ? `频道 ${attempt.publishTarget.botAccount.reviewGroupId ?? "无"}`
     : `QQ ${attempt.publishTarget.botAccount.qqUin}`;
   return (
     <details className="rounded-md border border-slate-200 bg-white">
@@ -4197,36 +5121,43 @@ function PublishAttemptDetail({ attempt, onRetry }: { attempt: PublishAttemptIte
           {attempt.nextRunAt ? <p className="font-bold text-amber-700 md:col-span-2">下次执行：{formatDateTime(attempt.nextRunAt)}</p> : null}
         </div>
         {attempt.lastError ? <p className="mt-2 break-all rounded-md bg-red-50 px-2 py-1 text-xs font-bold text-red-700">{attempt.lastError}</p> : null}
-        {attempt.verbose ? <PublishVerboseLog verbose={attempt.verbose} isOfficialQq={isOfficialQq} /> : null}
+        {attempt.verbose ? <PublishVerboseLog verbose={attempt.verbose} isForum={isForum} /> : null}
       </div>
     </details>
   );
 }
 
-function PublishVerboseLog({ verbose, isOfficialQq }: { verbose: NonNullable<PublishAttemptItem["verbose"]>; isOfficialQq?: boolean }) {
+function PublishVerboseLog({ verbose, isForum }: { verbose: NonNullable<PublishAttemptItem["verbose"]>; isForum?: boolean }) {
   const httpLogs = Array.isArray(verbose.http) ? verbose.http : [];
 
   return (
     <div className="mt-3 rounded-md border border-slate-200 bg-white p-3">
       <div className="flex flex-wrap items-center gap-2">
         <Badge className="rounded-full bg-slate-100 text-slate-700 shadow-none">模式 {String(verbose.mode ?? "unknown")}</Badge>
-        {isOfficialQq ? (
+        {isForum ? (
           <Badge className="rounded-full bg-violet-50 text-violet-700 shadow-none ring-1 ring-violet-200">QQ 频道论坛</Badge>
         ) : (
           <Badge className="rounded-full bg-blue-50 text-blue-700 shadow-none ring-1 ring-blue-200">登录态 {String(verbose.cookieStatus ?? "unknown")}</Badge>
         )}
         <span className="text-xs font-bold text-slate-500">
-          {isOfficialQq ? `正文 ${typeof verbose.contentLength === "number" ? verbose.contentLength : 0} 字 · 图片 ${typeof verbose.imageCount === "number" ? verbose.imageCount : 0} 张` : `渲染图 ${formatBytes(verbose.renderedBytes)} · 图片 ${typeof verbose.imageCount === "number" ? verbose.imageCount : 0} 张`}
+          {isForum ? `正文 ${typeof verbose.contentLength === "number" ? verbose.contentLength : 0} 字 · 图片 ${typeof verbose.imageCount === "number" ? verbose.imageCount : 0} 张` : `渲染图 ${formatBytes(verbose.renderedBytes)} · 图片 ${typeof verbose.imageCount === "number" ? verbose.imageCount : 0} 张`}
         </span>
         {verbose.publishedAt ? <span className="text-xs font-bold text-slate-500">发布 {formatDateTime(verbose.publishedAt)}</span> : null}
       </div>
       {verbose.note ? <p className="mt-2 text-xs font-semibold leading-5 text-amber-700">{verbose.note}</p> : null}
       <div className="mt-2 grid gap-2 text-xs font-semibold text-slate-500 md:grid-cols-2">
-        {isOfficialQq ? (
+        {isForum ? (
           <>
-            <p className="break-all">AppID：{verbose.appId ?? "未知"}</p>
-            <p className="break-all">频道 ID：{verbose.channelId ?? "未知"}</p>
-            {verbose.title ? <p className="break-all md:col-span-2">帖子标题：{verbose.title}</p> : null}
+            {verbose.mode === "official-qq-forum" ? (
+              <p className="break-all">AppID：{verbose.appId ?? "未知"}</p>
+            ) : (
+              <p className="break-all">guild_id：{verbose.guildId ?? "未知"}</p>
+            )}
+            <p className="break-all">channel_id：{verbose.channelId ?? "未知"}</p>
+            {verbose.threadId ? <p className="break-all md:col-span-2">thread_id：{verbose.threadId}</p> : null}
+            {verbose.taskId ? <p className="break-all md:col-span-2">task_id：{verbose.taskId}</p> : null}
+            {verbose.feedId ? <p className="break-all md:col-span-2">feed_id：{verbose.feedId}</p> : null}
+            {verbose.shareUrl ? <p className="break-all md:col-span-2">链接：{verbose.shareUrl}</p> : null}
           </>
         ) : (
           <>
@@ -4276,6 +5207,153 @@ function LogBlock({ title, value }: { title: string; value: unknown }) {
     <div className="mt-2">
       <p className="text-[11px] font-bold text-slate-400">{title}</p>
       <pre className="mt-1 max-h-56 overflow-auto rounded-md border border-slate-200 bg-white p-2 text-[11px] leading-5 text-slate-700">{formatLogValue(value)}</pre>
+    </div>
+  );
+}
+
+/** 管理页里统一的折叠分区：标题 + 说明 + 可选角标 + 右侧箭头。 */
+function ExpandableSection({
+  title,
+  description,
+  badge,
+  tone = "slate",
+  defaultOpen = false,
+  children,
+}: {
+  title: string;
+  description?: string;
+  badge?: string;
+  tone?: "slate" | "violet" | "sky" | "amber";
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const toneClass = {
+    slate: "bg-slate-100 text-slate-600",
+    violet: "bg-violet-50 text-violet-700",
+    sky: "bg-sky-50 text-sky-700",
+    amber: "bg-amber-50 text-amber-700",
+  }[tone];
+  return (
+    <section className="rounded-md border border-slate-200 bg-white">
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        className="flex w-full cursor-pointer items-start justify-between gap-3 px-3 py-3 text-left"
+      >
+        <div>
+          <p className="text-sm font-semibold text-slate-900">{title}</p>
+          {description ? <p className="mt-1 text-xs leading-5 text-slate-500">{description}</p> : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {badge ? <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${toneClass}`}>{badge}</span> : null}
+          <ChevronDownIcon className={`size-4 text-slate-400 transition-transform ${open ? "rotate-180" : ""}`} />
+        </div>
+      </button>
+      {open ? <div className="border-t border-slate-200 px-3 py-3">{children}</div> : null}
+    </section>
+  );
+}
+
+function SettingsSaveFooter({
+  hint,
+  className = "",
+  children,
+}: {
+  hint?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`flex flex-col gap-2 border-t border-slate-200 pt-3 sm:flex-row sm:items-center sm:justify-between ${className}`}>
+      {hint ? <p className="text-xs leading-5 text-slate-500">{hint}</p> : <span aria-hidden="true" />}
+      <div className="flex flex-wrap items-center gap-2 sm:justify-end">{children}</div>
+    </div>
+  );
+}
+
+/** 设置页的安静分组：标题 + 一句说明 + 字段，用细线分隔而不是嵌套卡片。 */
+function SettingsSection({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
+  return (
+    <section className="grid gap-3 border-t border-slate-200 pt-5 first:border-t-0 first:pt-0">
+      <div>
+        <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
+        {description ? <p className="mt-1 text-xs leading-5 text-slate-500">{description}</p> : null}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function SettingsField({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+  return (
+    <div className="grid gap-2">
+      <div>
+        <p className="text-sm font-medium text-slate-900">{label}</p>
+        {hint ? <p className="mt-1 text-xs leading-5 text-slate-500">{hint}</p> : null}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function ChoiceGroup<T extends string>({
+  value,
+  options,
+  disabled,
+  onChange,
+}: {
+  value: T;
+  options: { value: T; label: string; hint: string }[];
+  disabled?: boolean;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div className="grid gap-2 sm:grid-cols-2">
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          disabled={disabled}
+          aria-pressed={value === option.value}
+          onClick={() => onChange(option.value)}
+          className={`rounded-md border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-60 ${
+            value === option.value
+              ? "border-sky-500 bg-sky-50 ring-1 ring-sky-200"
+              : "border-slate-200 bg-white hover:border-slate-300"
+          }`}
+        >
+          <p className="text-sm font-semibold text-slate-900">{option.label}</p>
+          <p className="mt-0.5 text-xs leading-5 text-slate-500">{option.hint}</p>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function SettingsSwitchRow({
+  title,
+  description,
+  checked,
+  disabled,
+  ariaLabel,
+  onChange,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  disabled?: boolean;
+  ariaLabel: string;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+      <div>
+        <p className="text-sm font-medium text-slate-900">{title}</p>
+        <p className="mt-0.5 text-xs leading-5 text-slate-500">{description}</p>
+      </div>
+      <Switch checked={checked} disabled={disabled} aria-label={ariaLabel} onCheckedChange={onChange} className="mt-0.5 shrink-0" />
     </div>
   );
 }
@@ -4353,47 +5431,112 @@ function toForm(selectedTenant: TenantSummary, metadata: TenantMetadata): Tenant
     banner: metadata.banner,
     logoUrl: metadata.logoUrl,
     pendingPostLimit: metadata.pendingPostLimit,
+    publishRateLimitHourly: metadata.publishRateLimits.hourly,
+    publishRateLimitDaily: metadata.publishRateLimits.daily,
     postRulesText: metadata.postRules.join("\n"),
     services: toCustomServiceEntryDrafts(metadata.services),
     imageCompressionEnabled: metadata.imageCompression.enabled,
     imageCompressionQuality: metadata.imageCompression.quality,
     imageCompressionMaxDimension: metadata.imageCompression.maxDimension,
     imageMaxSizeMb: metadata.imageMaxSizeMb,
-    botStylishMessagesEnabled: metadata.botStylishMessagesEnabled,
     publishMode: metadata.publishMode,
     publishAccumulateMinImages: metadata.publishAccumulate.minImages,
     publishAccumulateMaxImages: metadata.publishAccumulate.maxImages,
     publishAccumulateStaleMinutes: metadata.publishAccumulate.staleMinutes,
     publishLlmSummaryEnabled: metadata.publishLlmSummaryEnabled,
-    enableColorSelection: metadata.enableColorSelection,
-    enableMarkdownRender: metadata.enableMarkdownRender,
-    enableFontSelection: metadata.enableFontSelection,
-    enableAnonymousAvatarSelection: metadata.enableAnonymousAvatarSelection,
+    followedPostCommentNotifyEnabled: metadata.followedPostCommentNotifyEnabled,
+    operateMode: metadata.operateMode ?? "bot",
+    manualPublishTemplate: metadata.manualPublishTemplate ?? { customText: "", suffixText: "", includePostId: true, includeAuthorQq: false },
+    manualWallQq: metadata.manualWallQq ?? "",
+  };
+}
+
+function aiProviderToForm(provider: AiProviderEndpoint): AiProviderForm {
+  return {
+    id: provider.id,
+    label: provider.label,
+    provider: provider.provider,
+    baseUrl: provider.baseUrl,
+    model: provider.model,
+    fallbackModels: provider.fallbackModels,
+    keyIds: provider.keyIds,
+  };
+}
+
+function emptyAiProviderForm(): AiProviderForm {
+  return {
+    id: `ep_${Math.random().toString(36).slice(2, 8)}`,
+    label: "",
+    provider: "openai_compatible",
+    baseUrl: "",
+    model: "",
+    fallbackModels: [],
+    keyIds: [],
   };
 }
 
 function aiSettingsToForm(settings: TenantAiSettings): AiSettingsForm {
+  const providers = settings.providers?.length
+    ? settings.providers
+    : [{
+      id: "default",
+      label: "",
+      provider: settings.provider,
+      baseUrl: settings.baseUrl ?? "",
+      model: settings.model ?? "",
+      fallbackModels: [],
+      keyIds: [],
+    }];
   return {
     enabled: settings.enabled,
     mode: settings.mode,
-    provider: settings.provider,
-    baseUrl: settings.baseUrl ?? "",
-    model: settings.model ?? "",
-    apiKey: "",
-    clearApiKey: false,
     temperature: settings.temperature,
     timeoutSeconds: settings.timeoutSeconds,
+    providers: providers.map(aiProviderToForm),
+    apiKeys: (settings.apiKeys ?? []).map((key) => ({ id: key.id, label: key.label, value: "", masked: key.masked })),
     privatePostAiEnabled: Boolean(settings.rules.privatePostAiEnabled),
+    aiReviewRules: {
+      blockedPatterns: settings.rules.aiReviewRules?.blockedPatterns ?? [],
+      allowedCategories: settings.rules.aiReviewRules?.allowedCategories ?? [],
+      tone: settings.rules.aiReviewRules?.tone ?? "",
+      strictPrivacy: settings.rules.aiReviewRules?.strictPrivacy ?? true,
+      ruleBasedReview: settings.rules.aiReviewRules?.ruleBasedReview ?? false,
+    },
+    aiReviewMode: settings.rules.aiReviewMode ?? "off",
+    aiReviewFeedbackEnabled: settings.rules.aiReviewFeedbackEnabled ?? true,
+    aiReviewConcurrency: settings.rules.aiReviewConcurrency ?? 2,
+    autoModeration: {
+      enabled: settings.rules.autoModeration?.enabled ?? false,
+      globalKillSwitch: settings.rules.autoModeration?.globalKillSwitch ?? false,
+      autoApproveEnabled: settings.rules.autoModeration?.autoApproveEnabled ?? false,
+      autoRejectEnabled: settings.rules.autoModeration?.autoRejectEnabled ?? false,
+      minimumConfidence: settings.rules.autoModeration?.minimumConfidence ?? 0.98,
+      autoApproveMinimumConfidence: settings.rules.autoModeration?.autoApproveMinimumConfidence ?? 0.98,
+      autoRejectMinimumConfidence: settings.rules.autoModeration?.autoRejectMinimumConfidence ?? 0.99,
+      delaySeconds: settings.rules.autoModeration?.delaySeconds ?? 60,
+    },
     postTaggingEnabled: settings.rules.postTaggingEnabled ?? true,
     postTagMaintenanceEnabled: settings.rules.postTagMaintenanceEnabled ?? true,
     privatePostAggregateDelaySeconds: settings.rules.privatePostAggregateDelaySeconds ?? 8,
     postTriggerKeywordsText: (settings.rules.postTriggerKeywords ?? []).join("\n"),
+    privatePostKeywordsText: Object.fromEntries(
+      PRIVATE_POST_KEYWORD_FIELDS.map((field) => [field.key, (settings.rules.privatePostKeywords?.[field.key] ?? []).join("，")]),
+    ) as Record<PrivatePostKeywordGroup, string>,
     privatePostPrompt: settings.rules.privatePostPrompt ?? "",
   };
 }
 
 function lines(value: string) {
   return value.split(/\r?\n|,/).map((item) => item.trim()).filter(Boolean);
+}
+
+/** 一行里用逗号/顿号/空白分隔多个关键词，去掉 # 前缀与超长词。 */
+function privatePostKeywordLines(value: string): string[] {
+  return value
+    .split(/[,，、\s]+/)
+    .map((item) => item.replace(/^[#＃]+/, "").trim().slice(0, 12))
+    .filter(Boolean)
+    .slice(0, 20);
 }
 
 function defaultOAuthClientForm(): OAuthClientForm {
@@ -4451,6 +5594,7 @@ function defaultBotForm(): BotForm {
     appSecret: "",
     displayName: "",
     reviewGroupId: "",
+    privateForwardGroupId: "",
     guildId: "",
     channelId: "",
     createPublishTarget: true,

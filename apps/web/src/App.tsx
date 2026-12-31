@@ -8,6 +8,7 @@ import {
   runWhenSubmissionIdle,
 } from "@/lib/attachment-upload-state";
 import { readQueryInt, writeQueryParams } from "@/lib/url-query";
+import { clearPostDraft, readLastDraftTenantId, readPostDraft, writeDraftMirrorSync, writePostDraft } from "@/lib/post-draft";
 import { buildLoginPathWithReturnTo, readLoginReturnTo, readOAuthAuthorizeSearchFromReturnTo } from "@/lib/oauth-login-return";
 import type { ActiveBan, AdminTab, AuthenticatedMe, CurrentMembership, MainTab, MeResponse, OAuthAuthorizeClientResponse, Pagination, PostItem, PostsTab, TenantMetadata } from "@/types/app";
 import { usePendingAttachments } from "@/hooks/useUploadImages";
@@ -19,26 +20,47 @@ import { TenantSelectionScreen } from "@/features/auth/TenantSelectionScreen";
 import { OAuthAuthorizeScreen } from "@/features/oauth/OAuthAuthorizeScreen";
 import { OpsStandaloneScreen } from "@/features/ops/OpsStandaloneScreen";
 import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
+import {
+  AccountMergeDialog,
+  AccountMergeDismissedHint,
+  clearMergePromptDismissedLocally,
+  confirmMergePromptDismissedLocally,
+  isMergePromptDismissedLocally,
+  isMergePromptDismissedMarkerKey,
+  markMergePromptDismissedLocally,
+} from "@/features/auth/AccountMergeDialog";
 import { SetupWizard } from "@/features/onboarding/SetupWizard";
 import { WallStatusScreen } from "@/features/onboarding/WallStatusScreen";
 import { AppShell } from "@/features/shell/AppShell";
+import { CampaignsPage } from "@/features/services/CampaignsPage";
+import { CampaignDetailPage } from "@/features/services/CampaignDetailPage";
 
 type AppRoute =
   | { kind: "tenant"; tab: MainTab; subTab?: AdminTab | PostsTab }
   | { kind: "login"; returnTo?: string }
   | { kind: "tenants" | "ops" }
-  | { kind: "oauth"; search: string };
+  | { kind: "oauth"; search: string }
+  | { kind: "campaigns"; filter?: string | undefined; keyword?: string | undefined }
+  | { kind: "campaign-detail"; campaignId: string }
+  | { kind: "broadcasts" }
+  | { kind: "graduations" }
+  | { kind: "heatboard" }
+  | { kind: "about" }
+  | { kind: "lingling" };
 
 type SelectTenantResponse = {
   ok: true;
   currentTenant: TenantSummary;
   currentMembership: CurrentMembership | null;
   activeBan: ActiveBan | null;
+  /** 服务端按新选的墙重算的合并提示标记（登录时可能还没选墙而给 false）。 */
+  shouldPromptAccountMerge?: boolean;
 };
 
 const tabPaths: Record<MainTab, string> = {
   post: "/post",
   posts: "/posts",
+  ai: "/ai",
   stats: "/stats",
   services: "/services",
   admin: "/admin",
@@ -48,6 +70,9 @@ const postsTabPaths: Record<PostsTab, string> = {
   mine: "/posts",
   review: "/posts/review",
   published: "/posts/published",
+  feedback: "/posts/feedback",
+  history: "/posts/history",
+  pendingPublish: "/posts/pending-publish",
 };
 
 const adminTabPaths: Record<AdminTab, string> = {
@@ -56,12 +81,14 @@ const adminTabPaths: Record<AdminTab, string> = {
   metadata: "/admin/metadata",
   bots: "/admin/bots",
   publish: "/admin/publish",
+  pluginConfig: "/admin/plugin-config",
   plugins: "/admin/plugins",
 };
 
 const mainTabTitles: Record<MainTab, string> = {
   post: "投稿",
   posts: "稿件",
+  ai: "AI 图谱",
   stats: "统计",
   services: "服务",
   admin: "管理",
@@ -71,6 +98,9 @@ const postsTabTitles: Record<PostsTab, string> = {
   mine: "你的稿件",
   review: "审核稿件",
   published: "已发布",
+  feedback: "意见",
+  history: "那年今日",
+  pendingPublish: "待发布",
 };
 
 const adminTabTitles: Record<AdminTab, string> = {
@@ -79,8 +109,25 @@ const adminTabTitles: Record<AdminTab, string> = {
   metadata: "墙面设置",
   bots: "机器人管理",
   publish: "发布管理",
-  plugins: "插件管理",
+  pluginConfig: "插件配置",
+  plugins: "插件状态",
 };
+
+/**
+ * 回查服务端是否已经记下跳过：用于请求超时后判断到底该说「已保存」还是「没保存」。
+ * 必须看显式的 dismissed——shouldPrompt 为 false 可能只是「本来就不需要提示」
+ * （例如已绑邮箱、墙没过 manual），不代表跳过写成功了。
+ */
+async function isMergePromptDismissedOnServer() {
+  try {
+    const data = await api<{ dismissed?: boolean }>("/api/me/account-merge", {
+      signal: AbortSignal.timeout(5_000),
+    });
+    return data.dismissed === true;
+  } catch {
+    return false;
+  }
+}
 
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
@@ -90,7 +137,9 @@ export function App() {
   const [route, setRoute] = useState<AppRoute>(() => routeFromPath(window.location.pathname));
   const [activeTab, setActiveTabState] = useState<MainTab>(() => {
     const initialRoute = routeFromPath(window.location.pathname);
-    return initialRoute.kind === "tenant" ? initialRoute.tab : "post";
+    if (initialRoute.kind === "tenant") return initialRoute.tab;
+    if (initialRoute.kind === "campaigns" || initialRoute.kind === "campaign-detail" || initialRoute.kind === "broadcasts" || initialRoute.kind === "graduations" || initialRoute.kind === "about") return "services";
+    return "post";
   });
   const [metadata, setMetadata] = useState<TenantMetadata>(defaultMetadata);
   const [oauthClientResponse, setOAuthClientResponse] = useState<OAuthAuthorizeClientResponse | null>(null);
@@ -98,7 +147,10 @@ export function App() {
   const [postsPagination, setPostsPagination] = useState<Pagination>(() => defaultPagination());
   const [postsPage, setPostsPageState] = useState(() => readQueryInt("page", 1, { min: 1 }));
   const [tenantDataLoading, setTenantDataLoading] = useState(false);
-  const [postText, setPostText] = useState("");
+  const [postText, setPostText] = useState(() => {
+    // 从本地存储同步回填最近一份草稿，避免刷新后先看到空表单再跳变。
+    return readPostDraft(readLastDraftTenantId())?.text ?? "";
+  });
   const [anonymous, setAnonymous] = useState(false);
   const [anonymousAvatar, setAnonymousAvatar] = useState<string>("");
   const [postBgColor, setPostBgColor] = useState<string>("");
@@ -111,10 +163,22 @@ export function App() {
     pendingPostLimit: number;
     message: string | null;
   } | null>(null);
+  const [selectedPostTags, setSelectedPostTags] = useState<Array<{ name: string; color?: string }>>([]);
+  const [topicQuery, setTopicQuery] = useState("");
+  const [topicSuggestions, setTopicSuggestions] = useState<Array<{ id: string; name: string; color: string; postCount: number }>>([]);
   const [adminUserDetailTarget, setAdminUserDetailTarget] = useState<{ userId: string; nonce: number } | null>(null);
+  // 账号合并引导：登录/刷新后按 /api/me 的标记弹出一次；关闭后本会话不再打扰。
+  const [accountMergeOpen, setAccountMergeOpen] = useState(false);
+  const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
+  // 跳过记录的保存状态：等待/成功/失败三态，提示文案据此变化。
+  const [accountMergeHintSaveState, setAccountMergeHintSaveState] = useState<"pending" | "saved" | "failed">("pending");
+  const [accountMergeDismissed, setAccountMergeDismissed] = useState(false);
+  const [locationKey, setLocationKey] = useState(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const submissionBusyRef = useRef(false);
+  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const topicTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { pending: pendingAttachments, add: addAttachments, remove: removeAttachment, validateBeforeUpload, markUploading, setProgress, markFailed, clearAll: clearAttachments } = usePendingAttachments({
     maxSizeMb: metadata.imageMaxSizeMb,
     compressionEnabled: metadata.imageCompression.enabled,
@@ -131,15 +195,106 @@ export function App() {
   const documentTenantName = route.kind === "tenant" ? selectedTenant?.name : undefined;
   const activeLogoUrl = (me?.authenticated ? selectedTenant?.logoUrl : hostTenant?.logoUrl)?.trim() || "/logo.svg";
   const availableNavItems = useMemo(() => {
+    const visibleNavItems = navItems.filter((item) => item.value !== "ai" || selectedTenant?.aiEnabled !== false);
     if (!currentRole) {
-      return navItems.filter((item) => item.value !== "admin");
+      return visibleNavItems.filter((item) => item.value !== "admin");
     }
-    return navItems.filter((item) => canAccess(currentRole, item.minRole));
-  }, [currentRole]);
+    return visibleNavItems.filter((item) => canAccess(currentRole, item.minRole));
+  }, [currentRole, selectedTenant?.aiEnabled]);
 
   async function refreshMe() {
     const data = await api<MeResponse>("/api/me");
     setMe(data);
+  }
+
+  // 登录/刷新后：服务端标记了「该提示绑定旧账号」就弹一次。
+  // 依赖 me 的存在与标记；用户关掉后本会话不再弹（accountMergeDismissed）。
+  // 弹窗前向服务端复核一次：另一个标签页刚点过「以后再说」时，本地 me 是旧快照，
+  // 直接用它会再弹一次（复核走 /api/me/account-merge，它读的是实时会话状态）。
+  useEffect(() => {
+    if (!me?.authenticated) return;
+    if (accountMergeDismissed) return;
+    if (!me.shouldPromptAccountMerge) return;
+    if (!me.currentTenant || !me.currentMembership) return;
+    // 同一浏览器的另一个标签页刚点过「以后再说」时，先看本地标记，连请求都不发。
+    if (isMergePromptDismissedLocally(me.user.id)) return;
+    let cancelled = false;
+    void (async () => {
+      // 5 秒超时 + 一次重试：网络抖动不该把这次登录的提示整个吞掉。
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const data = await api<{ shouldPrompt: boolean }>("/api/me/account-merge", {
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!cancelled && data.shouldPrompt) setAccountMergeOpen(true);
+          return;
+        } catch {
+          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1_200));
+        }
+      }
+      // 两次都失败：提示是可选的引导，宁可不打扰。
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [me, accountMergeDismissed]);
+
+  // 换账号（登出后重新登录）时要重置本次会话的跳过标记，
+  // 否则「保存跳过失败」的账号重新登录后仍会被压掉提示。
+  const lastPromptUserIdRef = useRef<string | null>(null);
+  const promptUserId = me?.authenticated ? me.user.id : null;
+  useEffect(() => {
+    if (lastPromptUserIdRef.current === promptUserId) return;
+    lastPromptUserIdRef.current = promptUserId;
+    setAccountMergeDismissed(false);
+  }, [promptUserId]);
+
+  // 另一个标签页点了「以后再说」：立刻收起本页可能还开着的合并弹窗。
+  useEffect(() => {
+    function handleStorage(event: StorageEvent) {
+      if (!isMergePromptDismissedMarkerKey(event.key)) return;
+      // 只认当前账号且仍有效的标记：别人账号跳过、或临时标记已过期，都不该影响本账号。
+      if (!promptUserId) return;
+      if (!isMergePromptDismissedLocally(promptUserId)) return;
+      setAccountMergeDismissed(true);
+      setAccountMergeOpen(false);
+    }
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [promptUserId]);
+
+  function dismissAccountMerge() {
+    setAccountMergeOpen(false);
+    setAccountMergeDismissed(true);
+  }
+
+  // 「以后再说」：持久化跳过（下次登录不再弹），并单独提示以后去哪里绑定。
+  // 提示要立刻弹出，不能等在请求后面——请求卡住时用户就看不到入口了。
+  // 写入失败也要给出入口提示——这次跳过仍在本会话生效，只是下次登录还会弹一次。
+  async function skipAccountMergeForGood() {
+    setAccountMergeOpen(false);
+    setAccountMergeDismissed(true);
+    const userId = me?.authenticated ? me.user.id : null;
+    if (userId) markMergePromptDismissedLocally(userId);
+    setAccountMergeHintSaveState("pending");
+    setAccountMergeHintOpen(true);
+    try {
+      await api("/api/me/account-merge/dismiss", {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (userId) confirmMergePromptDismissedLocally(userId);
+      setAccountMergeHintSaveState("saved");
+    } catch {
+      // 超时/响应丢失时服务端可能已经写成功，先回查再决定要不要说「没保存」。
+      const persisted = await isMergePromptDismissedOnServer();
+      setAccountMergeHintSaveState(persisted ? "saved" : "failed");
+      if (!persisted) {
+        // 没确认存上就撤掉本地标记：否则下次登录会被这个标记压掉提示。
+        if (userId) clearMergePromptDismissedLocally(userId);
+        toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
+      }
+    }
   }
 
   function navigate(nextRoute: AppRoute, mode: "push" | "replace" = "push") {
@@ -151,6 +306,8 @@ export function App() {
     setRoute(nextRoute);
     if (nextRoute.kind === "tenant") {
       setActiveTabState(nextRoute.tab);
+    } else if (nextRoute.kind === "broadcasts" || nextRoute.kind === "graduations" || nextRoute.kind === "about" || nextRoute.kind === "heatboard" || nextRoute.kind === "lingling") {
+      setActiveTabState("services");
     }
   }
 
@@ -245,6 +402,14 @@ export function App() {
         }>("/api/posts/pending-limit-status"),
       ]);
       setMetadata(metadataData);
+      // 管理员可能删除了草稿里选中的颜色/字体预设：metadata 一到就清掉失效值，
+      // 避免投稿时反复 400「请刷新页面后重试」而刷新又恢复同一个失效值。
+      const validBgColors = new Set((metadataData.availableBgColors ?? []).map((preset) => preset.value));
+      const validTextColors = new Set((metadataData.availableTextColors ?? []).map((preset) => preset.value));
+      const validFonts = new Set(metadataData.availableFonts ?? []);
+      setPostBgColor((current) => current && !validBgColors.has(current) ? "" : current);
+      setPostTextColor((current) => current && !validTextColors.has(current) ? "" : current);
+      setPostFont((current) => current && !validFonts.has(current) ? "" : current);
       setPosts(postsData.posts);
       setPostsPagination(postsData.pagination);
       setPostsPage(postsData.pagination.page);
@@ -258,7 +423,7 @@ export function App() {
   }
 
   async function refreshTenantData(page = postsPage) {
-    if (!me?.authenticated || !me.currentTenant || me.activeBan) {
+    if (!me?.authenticated || !me.currentTenant?.ready || me.activeBan) {
       return;
     }
 
@@ -308,8 +473,11 @@ export function App() {
     const syncRoute = () => {
       const nextRoute = routeFromPath(window.location.pathname);
       setRoute(nextRoute);
+      setLocationKey((key) => key + 1);
       if (nextRoute.kind === "tenant") {
         setActiveTabState(nextRoute.tab);
+      } else if (nextRoute.kind === "broadcasts" || nextRoute.kind === "graduations" || nextRoute.kind === "about" || nextRoute.kind === "lingling") {
+        setActiveTabState("services");
       }
     };
     window.addEventListener("popstate", syncRoute);
@@ -320,16 +488,76 @@ export function App() {
     void refreshTenantData().catch((caught) => {
       toast.error(caught instanceof Error ? caught.message : "无法读取校园墙数据");
     });
-  }, [me?.authenticated ? me.currentTenant?.id : null, me?.authenticated ? me.activeBan?.id : null]);
+  }, [me?.authenticated && me.currentTenant?.ready ? me.currentTenant.id : null, me?.authenticated ? me.activeBan?.id : null]);
 
   useEffect(() => {
-    if (!me?.authenticated || !me.currentTenant || me.activeBan) {
+    if (!me?.authenticated || !me.currentTenant?.ready || me.activeBan) {
       return;
     }
     void refreshTenantData(postsPage).catch((caught) => {
       toast.error(caught instanceof Error ? caught.message : "无法读取稿件列表");
     });
   }, [postsPage]);
+
+  // 草稿自动保存：正文/匿名/样式变化即写入浏览器本地数据库，按租户隔离。
+  // 切墙或登出时清理，避免恢复出上一个校园墙的草稿。
+  const draftTenantId = me?.authenticated && me.currentTenant ? me.currentTenant.id : null;
+  const draftKeyRef = useRef(draftTenantId);
+  useEffect(() => {
+    if (draftTenantId === draftKeyRef.current) {
+      return;
+    }
+    const previousTenantId = draftKeyRef.current;
+    draftKeyRef.current = draftTenantId;
+    setPublishImmediately(false);
+    setSelectedPostTags([]);
+    setTopicQuery("");
+    if (previousTenantId) {
+      void clearPostDraft(previousTenantId).catch(() => undefined);
+    }
+    const restored = readPostDraft(draftTenantId ?? "");
+    if (!restored) {
+      setPostText("");
+      setAnonymous(false);
+      setAnonymousAvatar("");
+      setPostBgColor("");
+      setPostTextColor("");
+      setPostFont("");
+      return;
+    }
+    setPostText(restored.text);
+    setAnonymous(restored.anonymous);
+    setAnonymousAvatar(restored.anonymousAvatar);
+    setPostBgColor(restored.bgColor);
+    setPostTextColor(restored.textColor);
+    setPostFont(restored.font);
+  }, [draftTenantId]);
+
+  useEffect(() => {
+    if (!draftTenantId) {
+      return;
+    }
+    const state = { text: postText, anonymous, anonymousAvatar, bgColor: postBgColor, textColor: postTextColor, font: postFont };
+    // 镜像随每次变化同步落盘，保证任何时候刷新都能回填。
+    writeDraftMirrorSync(draftTenantId, state);
+    // IndexedDB 提交去抖 250ms，避免每字一次事务。
+    if (draftSaveTimerRef.current) {
+      clearTimeout(draftSaveTimerRef.current);
+    }
+    draftSaveTimerRef.current = setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      void writePostDraft(draftTenantId, state).catch(() => undefined);
+    }, 250);
+    const handleUnload = () => {
+      // 关闭页面前取消未完成的提交：镜像已同步写入，正文不会丢。
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+    };
+    window.addEventListener("beforeunload", handleUnload);
+    return () => window.removeEventListener("beforeunload", handleUnload);
+  }, [draftTenantId, postText, anonymous, anonymousAvatar, postBgColor, postTextColor, postFont]);
 
   useEffect(() => {
     if (!me?.authenticated || !me.currentMembership) {
@@ -399,6 +627,10 @@ export function App() {
     });
     setMe(data);
     if (data.authenticated) {
+      // 用已合并旧号的凭据登录：已解析到主账号，明确告知用户。
+      if (data.mergedAccount) {
+        toast.info(data.mergedAccount.message, { duration: 8000 });
+      }
       if (data.user.passwordChangeRequired) {
         if (route.kind !== "login") {
           navigate({ kind: "login" }, "replace");
@@ -446,6 +678,9 @@ export function App() {
 
   async function logout() {
     await api<{ ok: true }>("/api/auth/logout", { method: "POST" }).catch(() => undefined);
+    if (draftTenantId) {
+      void clearPostDraft(draftTenantId).catch(() => undefined);
+    }
     setMe({ authenticated: false });
     setPostText("");
     clearAttachments();
@@ -472,12 +707,16 @@ export function App() {
       currentMembership: data.currentMembership,
       activeBan: data.activeBan,
       needsTenantSelection: false,
+      // 选墙后服务端按该墙重算了合并提示：覆盖登录时「未选墙→false」的旧值。
+      shouldPromptAccountMerge: data.shouldPromptAccountMerge ?? false,
     } : current);
     if (route.kind === "oauth") {
       return;
     }
     navigate({ kind: "tenant", tab: activeTab });
-    await loadTenantData(1);
+    if (data.currentTenant.ready && !data.activeBan) {
+      await loadTenantData(1);
+    }
   }
 
   function mutateSubmissionForm(mutation: () => void): boolean {
@@ -493,6 +732,30 @@ export function App() {
 
   function handleRemoveAttachment(attachmentId: string) {
     mutateSubmissionForm(() => removeAttachment(attachmentId));
+  }
+
+  useEffect(() => {
+    if (!metadata.enableHeatBoard) {
+      setTopicSuggestions([]);
+      return;
+    }
+    if (topicTimerRef.current) clearTimeout(topicTimerRef.current);
+    topicTimerRef.current = setTimeout(async () => {
+      const q = topicQuery.trim();
+      try {
+        const data = await api<{ tags: Array<{ id: string; name: string; color: string; postCount: number }> }>(`/api/post-tags/search?${new URLSearchParams(q ? { q } : {})}`);
+        setTopicSuggestions(data.tags);
+      } catch {
+        setTopicSuggestions([]);
+      }
+    }, 180);
+    return () => { if (topicTimerRef.current) clearTimeout(topicTimerRef.current); };
+  }, [metadata.enableHeatBoard, topicQuery]);
+
+  async function addTopicName(name: string) {
+    const q = name.trim().replace(/^#+/, "");
+    if (!q) return;
+    setSelectedPostTags((current) => current.some((tag) => tag.name === q) ? current : current.length >= 5 ? current : [...current, { name: q }]);
   }
 
   async function submitPost() {
@@ -548,8 +811,14 @@ export function App() {
         postFont || undefined,
         anonymousAvatar || undefined,
         metadata.publishMode === "accumulate" ? publishImmediately : false,
+        selectedPostTags.map((tag) => tag.name),
       );
       clearAttachments(submissionAttachmentIds);
+      // 取消尚未落盘的 IndexedDB 提交，避免提交后 250ms 内又把旧草稿写回去。
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
       setPostText("");
       setAnonymous(false);
       setAnonymousAvatar("");
@@ -557,6 +826,11 @@ export function App() {
       setPostTextColor("");
       setPostFont("");
       setPublishImmediately(false);
+      setSelectedPostTags([]);
+      setTopicQuery("");
+      if (draftTenantId) {
+        void clearPostDraft(draftTenantId).catch(() => undefined);
+      }
       toast.success("投稿已提交，等待审核。");
       const [data, pendingStatus] = await Promise.all([
         api<{ posts: PostItem[]; pagination: Pagination }>("/api/posts/mine?page=1&limit=10"),
@@ -632,10 +906,10 @@ export function App() {
 
   if (canOpenOps(me) && (route.kind === "ops" || me.memberships.length === 0)) {
     if (me.memberships.length > 0) {
-      return <OpsStandaloneScreen me={me} onBackToTenants={() => navigate({ kind: "tenants" })} onTenantCreated={refreshMe} onEnterTenant={selectTenant} onLogout={logout} />;
+      return <OpsStandaloneScreen me={me} multiTenant={!singleMode} onBackToTenants={() => navigate({ kind: "tenants" })} onTenantCreated={refreshMe} onEnterTenant={selectTenant} onLogout={logout} />;
     }
 
-    return <OpsStandaloneScreen me={me} onTenantCreated={refreshMe} onEnterTenant={selectTenant} onLogout={logout} />;
+    return <OpsStandaloneScreen me={me} multiTenant={!singleMode} onTenantCreated={refreshMe} onEnterTenant={selectTenant} onLogout={logout} />;
   }
 
   if (me.needsTenantSelection || !me.currentTenant || !me.currentMembership) {
@@ -676,9 +950,7 @@ export function App() {
     );
   }
 
-  // A wall is only operable once its bot has connected at least once. Until then
-  // route the operating admin through the guided setup wizard; other members see
-  // a short pending notice.
+  // 连接墙号或启用手动运营后，按向导保存的配置加载工作区。
   if (!me.currentTenant.ready) {
     if (me.currentMembership.role === "admin") {
       return (
@@ -703,8 +975,13 @@ export function App() {
   }
 
   return (
-    <AppShell
-      activeTab={activeTab}
+    <>
+      <AppShell
+        onMergePromptSkipped={() => {
+          setAccountMergeDismissed(true);
+          setAccountMergeOpen(false);
+        }}
+        activeTab={activeTab}
       adminTab={route.kind === "tenant" && route.tab === "admin" ? (route.subTab as AdminTab | undefined) ?? "users" : "users"}
       me={me as AuthenticatedMe & { currentTenant: NonNullable<AuthenticatedMe["currentTenant"]>; currentMembership: NonNullable<AuthenticatedMe["currentMembership"]> }}
       navItems={availableNavItems}
@@ -724,6 +1001,13 @@ export function App() {
       pendingLimitBlocked={Boolean(pendingLimitStatus?.blocked)}
       pendingLimitMessage={pendingLimitStatus?.message ?? null}
       pendingAttachments={pendingAttachments}
+      topicQuery={topicQuery}
+      topicSuggestions={topicSuggestions}
+      selectedPostTags={selectedPostTags}
+      onTopicQueryChange={setTopicQuery}
+      onTopicAdd={(name: string) => setSelectedPostTags((current) => current.some((tag) => tag.name === name) ? current : current.length >= 5 ? current : [...current, { name }])}
+      onTopicClearAll={() => setSelectedPostTags([])}
+      onTopicRemove={(name: string) => setSelectedPostTags((current) => current.filter((tag) => tag.name !== name))}
       onActiveTabChange={setActiveTab}
       onAdminTabChange={setAdminSubTab}
       onAnonymousChange={(value) => mutateSubmissionForm(() => setAnonymous(value))}
@@ -747,7 +1031,27 @@ export function App() {
       onRefreshTenantData={() => refreshTenantData(postsPage)}
       onRemoveAttachment={handleRemoveAttachment}
       onSubmitPost={submitPost}
-    />
+      />
+      {/* 切换运营模式后首次登录：提示把之前的网页账号绑过来（可跳过，服务页仍可操作）。 */}
+      <AccountMergeDialog
+        open={accountMergeOpen}
+        currentQqUin={me.user.qqUin}
+        onClose={() => dismissAccountMerge()}
+        onSkip={() => void skipAccountMergeForGood()}
+        onMerged={async () => {
+          // 合并会把旧号稿件迁到当前账号，因此「我的稿件」列表必须一起刷新。
+          await refreshMe();
+          await refreshTenantData(postsPage);
+        }}
+      />
+      {/* 「以后再说」之后的单独提示：明确告知以后的绑定入口。 */}
+      <AccountMergeDismissedHint
+        // 两个弹窗互斥：从入口重新打开合并弹窗时，不再叠一个提示在上面。
+        open={accountMergeHintOpen && !accountMergeOpen}
+        saveState={accountMergeHintSaveState}
+        onClose={() => setAccountMergeHintOpen(false)}
+      />
+    </>
   );
 }
 
@@ -782,6 +1086,34 @@ function routeFromPath(pathname: string): AppRoute {
   }
   if (normalized === "/oauth/authorize") {
     return { kind: "oauth", search: window.location.search };
+  }
+  if (normalized.startsWith("/services/campaigns")) {
+    const suffix = normalized.slice("/services/campaigns".length);
+    const detailMatch = /^\/([^/?#]+)$/.exec(suffix);
+    if (detailMatch) {
+      return { kind: "campaign-detail", campaignId: decodeURIComponent(detailMatch[1] as string) };
+    }
+    const params = new URLSearchParams(window.location.search);
+    const filter = params.get("filter") ?? undefined;
+    const keyword = params.get("q") ?? undefined;
+    return filter || keyword
+      ? { kind: "campaigns", filter, keyword }
+      : { kind: "campaigns" };
+  }
+  if (normalized === "/services/broadcasts") {
+    return { kind: "broadcasts" };
+  }
+  if (normalized === "/services/graduations") {
+    return { kind: "graduations" };
+  }
+  if (normalized === "/services/heatboard") {
+    return { kind: "heatboard" };
+  }
+  if (normalized === "/services/about") {
+    return { kind: "about" };
+  }
+  if (normalized === "/services/lingling") {
+    return { kind: "lingling" };
   }
 
   // Note: "/posts" (the bare posts path) intentionally resolves without an
@@ -827,6 +1159,31 @@ function pathFromRoute(route: AppRoute) {
   if (route.kind === "oauth") {
     return `/oauth/authorize${route.search}`;
   }
+  if (route.kind === "campaigns") {
+    const params = new URLSearchParams();
+    if (route.filter) params.set("filter", route.filter);
+    if (route.keyword) params.set("q", route.keyword);
+    const qs = params.toString();
+    return `/services/campaigns${qs ? `?${qs}` : ""}`;
+  }
+  if (route.kind === "campaign-detail") {
+    return `/services/campaigns/${encodeURIComponent(route.campaignId)}`;
+  }
+  if (route.kind === "broadcasts") {
+    return "/services/broadcasts";
+  }
+  if (route.kind === "graduations") {
+    return "/services/graduations";
+  }
+  if (route.kind === "heatboard") {
+    return "/services/heatboard";
+  }
+  if (route.kind === "about") {
+    return "/services/about";
+  }
+  if (route.kind === "lingling") {
+    return "/services/lingling";
+  }
   if (route.kind === "login") {
     return route.returnTo ? buildLoginPathWithReturnTo(route.returnTo) : "/login";
   }
@@ -851,6 +1208,18 @@ function pageTitleFromRoute(route: AppRoute, systemRole?: AuthenticatedMe["user"
   }
   if (route.kind === "oauth") {
     return "OAuth 授权";
+  }
+  if (route.kind === "broadcasts") {
+    return "广播通知";
+  }
+  if (route.kind === "graduations") {
+    return "毕业生去向";
+  }
+  if (route.kind === "about") {
+    return "关于";
+  }
+  if (route.kind === "lingling") {
+    return "吉祥萌宠";
   }
   if (route.kind !== "tenant") {
     return "Campux";

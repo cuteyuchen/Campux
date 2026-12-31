@@ -8,6 +8,9 @@ const configSchema = z.object({
   CAMPUX_SERVER_HOST: z.string().default("0.0.0.0"),
   CAMPUX_SERVER_PORT: z.coerce.number().int().positive().default(8989),
   CAMPUX_WEB_ORIGIN: z.string().default("http://localhost:5180"),
+  // 服务器内部互相拉取资源(如发布器下载渲染图)用的 origin。默认回落到公网 origin。
+  // 用于 pod 内无法 hairpin 访问公网域名(云安全组拒绝节点自访问)的场景。
+  CAMPUX_INTERNAL_WEB_ORIGIN: z.string().optional(),
   CAMPUX_WEB_DIST_DIR: z.string().default("apps/web/dist"),
   S3_ENDPOINT: z.string().default("http://localhost:9000"),
   S3_REGION: z.string().default("auto"),
@@ -61,6 +64,10 @@ const configSchema = z.object({
   CLOUDFLARE_API_KEY: z.string().optional(),
   CAMPUX_CLOUDFLARE_ZONE_ID: z.string().optional(),
   CLOUDFLARE_ZONE_ID: z.string().optional(),
+  // QQ 频道机器人（personal_qq）接入配置。
+  // CAMPUX_PERSONAL_QQ_MCP_URL: 覆盖 QQ 开放平台 MCP 网关地址。默认
+  // https://graph.qq.com/mcp_gateway/open_platform_agent_mcp/mcp（一般无需设置）。
+  CAMPUX_PERSONAL_QQ_MCP_URL: z.string().default(""),
 });
 
 const DEFAULT_TELEMETRY_ENDPOINT = "https://dash.campux.top";
@@ -146,6 +153,7 @@ export function loadConfig() {
     serverHost: env.CAMPUX_SERVER_HOST,
     serverPort: env.CAMPUX_SERVER_PORT,
     webOrigin: env.CAMPUX_WEB_ORIGIN,
+    internalWebOrigin: env.CAMPUX_INTERNAL_WEB_ORIGIN ?? env.CAMPUX_WEB_ORIGIN,
     webDistDir: env.CAMPUX_WEB_DIST_DIR,
     s3: {
       endpoint: env.S3_ENDPOINT,
@@ -190,6 +198,10 @@ export function loadConfig() {
           ?? nonEmpty(env.CLOUDFLARE_API_KEY),
         zoneId: nonEmpty(env.CAMPUX_CLOUDFLARE_ZONE_ID) ?? nonEmpty(env.CLOUDFLARE_ZONE_ID),
       },
+    },
+    // QQ 频道机器人（personal_qq）专用配置。
+    personalQq: {
+      mcpUrl: env.CAMPUX_PERSONAL_QQ_MCP_URL.trim(),
     },
   };
 }

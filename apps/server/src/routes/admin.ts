@@ -4,7 +4,7 @@ import { Prisma, TransactionIsolationLevel, type TenantRole } from "@campux/db";
 import { requireTenantRole } from "../lib/auth";
 import { prisma } from "../lib/prisma";
 import {
-  assertTenantMembershipRoleChangeAllowed,
+  assertTenantAdminRoleChangeAllowed,
   isTransactionSerializationFailure,
   retryTransactionSerializationFailures,
   tenantAdminInvariantErrorResponse,
@@ -12,16 +12,17 @@ import {
 import { decryptJson, encryptJson } from "../lib/secret-json";
 import { writeAuditLog } from "../lib/audit";
 import { buildUserContainsSearch, findUserIdsByContainsSearch } from "../lib/user-search";
-import { defaultPublishIntervalSeconds, enqueueAttempt, resumePublishAttemptsWaitingForCookies, schedulePublishAttempt } from "../runtime/publishing";
+import { defaultPublishIntervalSeconds, enqueueAttempt, resumePublishAttemptsWaitingForCookies, schedulePublishAttempt, schedulePublishAttemptInTransaction, lockPublishQuota, reserveTenantPublishQuota, quotaReservationPostIdsForAttempt } from "../runtime/publishing";
 import { pushFollowedPostCommentDigestForPost } from "../runtime/followed-post-comments";
+import { readTenantFollowedPostCommentNotifyEnabled } from "../lib/tenant-metadata";
 import type { OneBotRuntime } from "../runtime/onebot";
 import type { RuntimeQueue } from "../runtime/queue";
-import { qzoneCookieDomain, refreshQZoneCookiesViaBot } from "../lib/bot-workflows";
+import { BotWorkflowError, isQqForumPlatform, qzoneCookieDomain, refreshQZoneCookiesViaBot } from "../lib/bot-workflows";
 import { checkAndUpdateQZoneSession } from "../lib/qzone-cookies";
 import { pollQZoneQrLogin, startQZoneQrLogin } from "../lib/qzone-login";
 import { formatBanNotify, formatUnbanNotify } from "../lib/bot-messages";
+import { listPersonalQqChannels, listPersonalQqGuilds } from "../runtime/personal-qq";
 import { listOfficialQqChannels, listOfficialQqGuilds } from "../runtime/official-qq";
-import { BotWorkflowError } from "../lib/bot-workflows";
 import {
   banManagementErrorResponse,
   endActiveBanRecords,
@@ -29,7 +30,7 @@ import {
 } from "../lib/ban-management";
 import { runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
 
-const roleSchema = z.enum(["submitter", "reviewer", "admin"]);
+const roleSchema = z.enum(["submitter", "broadcaster", "reviewer", "admin"]);
 
 const memberParamsSchema = z.object({
   id: z.string().min(1),
@@ -76,6 +77,7 @@ const botCreateSchema = z.discriminatedUnion("platform", [
     qqUin: z.string().regex(/^\d+$/, "Bot QQ 必须是数字"),
     displayName: z.string().min(1).max(80),
     reviewGroupId: z.string().trim().max(40).optional(),
+    privateForwardGroupId: z.string().trim().regex(/^\d*$/, "私聊转发群号必须是数字").max(40).optional(),
     reviewNotificationEnabled: z.boolean().default(false),
     reviewQueueAutoReminderEnabled: z.boolean().default(false),
     reviewQueueReminderThresholdHours: z.number().int().min(1).max(168).default(6),
@@ -92,6 +94,14 @@ const botCreateSchema = z.discriminatedUnion("platform", [
     channelId: z.string().trim().min(1, "频道 ID 不能为空").max(40),
     enabled: z.boolean().default(true),
   }),
+  z.object({
+    platform: z.literal("personal_qq"),
+    personalQqToken: z.string().trim().min(1, "QQ 频道机器人 token 不能为空").max(1000),
+    displayName: z.string().min(1).max(80),
+    guildId: z.string().trim().regex(/^\d+$/, "频道 ID 必须是数字").max(40),
+    channelId: z.string().trim().min(1, "版块 ID 不能为空").max(40),
+    enabled: z.boolean().default(true),
+  }),
 ]);
 
 const publishTextTemplateSchema = z.object({
@@ -106,10 +116,16 @@ const publishTextTemplateSchema = z.object({
 
 const botPatchSchema = z.object({
   displayName: z.string().trim().min(1).max(80).optional(),
-  enabled: z.boolean().optional(),
-  reviewGroupId: z.string().trim().max(40).nullable().optional(),
+  /** 仅 onebot：修正填错的墙号 QQ（同租户内唯一），在事务内原地更新，保留 BotAccount.id。 */
+  qqUin: z.string().regex(/^\d+$/, "Bot QQ 必须是数字").optional(),
   officialAppId: z.string().regex(/^\d+$/, "AppID 必须是数字").optional(),
   officialAppSecret: z.string().trim().min(1).max(500).optional(),
+  enabled: z.boolean().optional(),
+  reviewGroupId: z.string().trim().max(40).nullable().optional(),
+  privateForwardGroupId: z.string().trim().regex(/^\d*$/, "私聊转发群号必须是数字").max(40).nullable().optional(),
+  guildId: z.string().trim().regex(/^\d+$/, "频道 ID 必须是数字").max(40).optional(),
+  channelId: z.string().trim().max(40).optional(),
+  personalQqToken: z.string().trim().min(1).max(1000).optional(),
   reviewNotificationEnabled: z.boolean().optional(),
   reviewQueueAutoReminderEnabled: z.boolean().optional(),
   reviewQueueReminderThresholdHours: z.number().int().min(1).max(168).optional(),
@@ -134,13 +150,18 @@ const botParamsOnlySchema = z.object({
   id: z.string().min(1),
 });
 
-const officialQqChannelQuerySchema = z.object({
+const qqChannelQuerySchema = z.object({
   guildId: z.string().trim().min(1).max(40),
 });
 
 const officialQqDiscoverySchema = z.object({
   appId: z.string().regex(/^\d+$/, "AppID 必须是数字"),
   appSecret: z.string().trim().min(1).max(500),
+  guildId: z.string().trim().min(1).max(40).optional(),
+});
+
+const personalQqDiscoverySchema = z.object({
+  personalQqToken: z.string().trim().min(1).max(1000),
   guildId: z.string().trim().min(1).max(40).optional(),
 });
 
@@ -170,7 +191,7 @@ const memberSortSchema = z.enum([
 
 const memberQuerySchema = paginationQuerySchema.extend({
   q: z.string().max(80).optional(),
-  role: z.enum(["all", "submitter", "reviewer", "admin"]).default("all"),
+  role: z.enum(["all", "submitter", "broadcaster", "reviewer", "admin"]).default("all"),
   sort: memberSortSchema.default("joined_asc"),
 });
 
@@ -367,9 +388,25 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
     }
 
     let member;
+    let authDenied = false;
     try {
       member = await retryTransactionSerializationFailures(
         () => prisma.$transaction(async (tx) => {
+          // Hierarchy: system_operator > operations_admin > tenant admin.
+          // A tenant admin must not demote/modify a user with a higher system role.
+          const targetSystemRole = user.systemRole;
+          const actorSystemRole = context.user.systemRole;
+          const systemRank: Record<string, number> = {
+            system_operator: 3,
+            operations_admin: 2,
+          };
+          const targetRank = systemRank[targetSystemRole ?? ""] ?? 0;
+          const actorRank = systemRank[actorSystemRole ?? ""] ?? 0;
+          if (targetRank > actorRank) {
+            authDenied = true;
+            return null;
+          }
+
           const existingMembership = await tx.tenantMembership.findUnique({
             where: {
               tenantId_userId: {
@@ -383,7 +420,11 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
             const adminCount = await tx.tenantMembership.count({
               where: { tenantId: context.selectedTenant.id, role: "admin" },
             });
-            assertTenantMembershipRoleChangeAllowed({
+            assertTenantAdminRoleChangeAllowed({
+              actorSystemRole: context.user.systemRole,
+              actorUserId: context.user.id,
+              targetUserId: user.id,
+              targetSystemRole: user.systemRole,
               currentRole: existingMembership.role,
               nextRole: body.role,
               adminCount,
@@ -420,6 +461,13 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       throw error;
     }
 
+    if (authDenied) {
+      return reply.code(403).send({ message: "权限不足：无法修改比自己级别更高的成员" });
+    }
+    if (!member) {
+      return reply.code(404).send({ message: "成员不存在" });
+    }
+
     await writeAuditLog({
       tenantId: context.selectedTenant.id,
       actorId: context.user.id,
@@ -450,16 +498,37 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
               id: params.id,
               tenantId: context.selectedTenant.id,
             },
+            include: { user: true },
           });
           if (!member) {
             return null;
+          }
+
+          // Hierarchy: system_operator > operations_admin > tenant admin.
+          // A tenant admin must not demote/remove a user with a higher system role.
+          const targetSystemRole = member.user.systemRole;
+          const actorSystemRole = context.user.systemRole;
+          const systemRank: Record<string, number> = {
+            system_operator: 3,
+            operations_admin: 2,
+          };
+          const targetRank = systemRank[targetSystemRole ?? ""] ?? 0;
+          const actorRank = systemRank[actorSystemRole ?? ""] ?? 0;
+          if (targetRank > actorRank) {
+            return reply.code(403).send({
+              message: "权限不足：无法修改比自己级别更高的成员",
+            });
           }
 
           if (member.role === "admin" && body.role !== "admin") {
             const adminCount = await tx.tenantMembership.count({
               where: { tenantId: context.selectedTenant.id, role: "admin" },
             });
-            assertTenantMembershipRoleChangeAllowed({
+            assertTenantAdminRoleChangeAllowed({
+              actorSystemRole: context.user.systemRole,
+              actorUserId: context.user.id,
+              targetUserId: member.user.id,
+              targetSystemRole: member.user.systemRole,
               currentRole: member.role,
               nextRole: body.role,
               adminCount,
@@ -782,7 +851,7 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
 
     return {
       bots: bots.map((bot) => {
-        const connection = bot.platform === "official_qq"
+        const connection = isQqForumPlatform(bot.platform)
           ? { online: bot.enabled, connectionCount: bot.enabled ? 1 : 0 }
           : oneBot?.getBotConnectionStatus(bot.qqUin.toString(), bot.id);
         const rows = inboxByBot.get(bot.id) ?? [];
@@ -849,13 +918,16 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
     }
   });
 
-  app.get("/api/admin/bots/:id/official-qq/guilds", async (request, reply) => {
+  app.post("/api/admin/personal-qq/discovery", async (request, reply) => {
     const context = await requireTenantRole(request, reply, "admin");
-    const params = botParamsOnlySchema.parse(request.params);
-    const bot = await prisma.botAccount.findFirst({ where: { id: params.id, tenantId: context.selectedTenant.id, platform: "official_qq" } });
-    if (!bot) return reply.code(404).send({ message: "QQ 官方机器人不存在" });
+    const body = personalQqDiscoverySchema.parse(request.body);
+    const bot = { id: `discovery:token`, qqUin: 0n, personalQqToken: encryptJson({ token: body.personalQqToken.trim() }) as Prisma.JsonValue, reviewGroupId: null as string | null };
     try {
-      const discovered = await runWithActiveTenantLease(prisma, context.selectedTenant.id, async () => ({ guilds: await listOfficialQqGuilds(bot) }));
+      const discovered = await runWithActiveTenantLease(prisma, context.selectedTenant.id, async () => (
+        body.guildId
+          ? { channels: await listPersonalQqChannels(undefined, bot, body.guildId) }
+          : { guilds: await listPersonalQqGuilds(undefined, bot) }
+      ));
       if (!discovered.active) return reply.code(409).send({ message: "校园墙已暂停或归档" });
       return discovered.value;
     } catch (error) {
@@ -864,35 +936,53 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
     }
   });
 
-  app.get("/api/admin/bots/:id/official-qq/channels", async (request, reply) => {
-    const context = await requireTenantRole(request, reply, "admin");
-    const params = botParamsOnlySchema.parse(request.params);
-    const query = officialQqChannelQuerySchema.parse(request.query);
-    const bot = await prisma.botAccount.findFirst({ where: { id: params.id, tenantId: context.selectedTenant.id, platform: "official_qq" } });
-    if (!bot) return reply.code(404).send({ message: "QQ 官方机器人不存在" });
-    try {
-      const discovered = await runWithActiveTenantLease(prisma, context.selectedTenant.id, async () => ({ channels: await listOfficialQqChannels(bot, query.guildId) }));
-      if (!discovered.active) return reply.code(409).send({ message: "校园墙已暂停或归档" });
-      return discovered.value;
-    } catch (error) {
-      if (error instanceof BotWorkflowError) return reply.code(error.statusCode).send({ message: error.message });
-      throw error;
+  for (const platform of ["personal_qq", "official_qq"] as const) {
+    const path = platform === "official_qq" ? "official-qq" : "personal-qq";
+    for (const resource of ["guilds", "channels"] as const) {
+      app.get(`/api/admin/bots/:id/${path}/${resource}`, async (request, reply) => {
+        const context = await requireTenantRole(request, reply, "admin");
+        const params = botParamsOnlySchema.parse(request.params);
+        const guildId = resource === "channels" ? qqChannelQuerySchema.parse(request.query).guildId : null;
+        const bot = await prisma.botAccount.findFirst({
+          where: { id: params.id, tenantId: context.selectedTenant.id, platform },
+        });
+        if (!bot) return reply.code(404).send({ message: "QQ 频道机器人不存在" });
+        try {
+          const discovered = await runWithActiveTenantLease(prisma, context.selectedTenant.id, async () => {
+            if (guildId) {
+              const channels = platform === "official_qq"
+                ? await listOfficialQqChannels(bot, guildId)
+                : await listPersonalQqChannels(undefined, bot, guildId);
+              return { channels };
+            }
+            const guilds = platform === "official_qq"
+              ? await listOfficialQqGuilds(bot)
+              : await listPersonalQqGuilds(undefined, bot);
+            return { guilds };
+          });
+          if (!discovered.active) return reply.code(409).send({ message: "校园墙已暂停或归档" });
+          return discovered.value;
+        } catch (error) {
+          if (error instanceof BotWorkflowError) return reply.code(error.statusCode).send({ message: error.message });
+          throw error;
+        }
+      });
     }
-  });
+  }
 
   app.post("/api/admin/bots", async (request, reply) => {
     const context = await requireTenantRole(request, reply, "admin");
     const body = botCreateSchema.parse(request.body);
-    if (body.platform === "official_qq") {
-      const identityUin = BigInt(body.appId);
+    if (body.platform !== "onebot") {
+      const credentials = body.platform === "official_qq"
+        ? { qqUin: BigInt(body.appId), officialAppId: body.appId, officialAppSecret: encryptJson(body.appSecret) }
+        : { qqUin: BigInt(body.guildId), personalQqToken: encryptJson({ token: body.personalQqToken }) };
 
       const bot = await prisma.botAccount.create({
         data: {
           tenantId: context.selectedTenant.id,
-          platform: "official_qq",
-          qqUin: identityUin,
-          officialAppId: body.appId,
-          officialAppSecret: encryptJson(body.appSecret.trim()),
+          platform: body.platform,
+          ...credentials,
           displayName: body.displayName,
           reviewGroupId: body.channelId.trim(),
           enabled: body.enabled,
@@ -922,7 +1012,7 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
         targetId: bot.id,
         detail: {
           platform: body.platform,
-          appId: body.appId,
+          ...(body.platform === "official_qq" ? { appId: body.appId } : { guildId: body.guildId }),
           displayName: body.displayName,
           channelId: body.channelId.trim(),
         },
@@ -943,6 +1033,9 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       return reply.code(409).send({ message: "这个机器人 QQ 已经绑定到其他校园墙" });
     }
 
+    const privateForwardGroupId = body.privateForwardGroupId === undefined
+      ? body.reviewGroupId?.trim() || null
+      : body.privateForwardGroupId.trim() || null;
     const bot = await prisma.$transaction(async (tx) => {
       if (body.platform === "onebot" && body.reviewNotificationEnabled) {
         await tx.botAccount.updateMany({
@@ -963,6 +1056,9 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
           qqUin: identityUin,
           displayName: body.displayName,
           reviewGroupId: body.reviewGroupId?.trim() || null,
+          // 未显式传值（旧客户端/默认表单）时沿用审核群，保持「私聊转发到审核群」的既有行为；
+          // 显式传空串表示关闭转发。
+          privateForwardGroupId,
           reviewNotificationEnabled: body.reviewNotificationEnabled,
           reviewQueueAutoReminderEnabled: body.reviewQueueAutoReminderEnabled,
           reviewQueueReminderThresholdHours: body.reviewQueueReminderThresholdHours,
@@ -1001,6 +1097,7 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
         qqUin: body.qqUin,
         displayName: body.displayName,
         reviewGroupId: body.reviewGroupId?.trim() || null,
+        privateForwardGroupId,
         reviewNotificationEnabled: body.reviewNotificationEnabled,
         reviewQueueAutoReminderEnabled: body.reviewQueueAutoReminderEnabled,
         reviewQueueReminderThresholdHours: body.reviewQueueReminderThresholdHours,
@@ -1027,8 +1124,26 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
     if (!bot) {
       return reply.code(404).send({ message: "Bot 账号不存在" });
     }
-    if (bot.platform === "official_qq" && body.reviewGroupId !== undefined && !body.reviewGroupId?.trim()) {
-      return reply.code(400).send({ message: "稿件推送论坛子频道 ID 不能为空" });
+    const nextChannelId = body.channelId ?? body.reviewGroupId;
+    if (isQqForumPlatform(bot.platform) && nextChannelId !== undefined && !nextChannelId?.trim()) {
+      return reply.code(400).send({ message: "稿件推送论坛版块 ID 不能为空" });
+    }
+    const nextOnebotQq =
+      bot.platform === "onebot" && body.qqUin !== undefined && body.qqUin.trim() !== String(bot.qqUin)
+        ? BigInt(body.qqUin.trim())
+        : null;
+    if (nextOnebotQq !== null) {
+      const conflict = await prisma.botAccount.findFirst({
+        where: {
+          tenantId: context.selectedTenant.id,
+          qqUin: nextOnebotQq,
+          id: { not: bot.id },
+        },
+        select: { id: true },
+      });
+      if (conflict) {
+        return reply.code(409).send({ message: "该 QQ 已绑定本校园墙的其他墙号" });
+      }
     }
 
     const updated = await prisma.$transaction(async (tx) => {
@@ -1053,8 +1168,13 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
           ...(body.displayName === undefined ? {} : { displayName: body.displayName }),
           ...(body.enabled === undefined ? {} : { enabled: body.enabled }),
           ...(body.reviewGroupId === undefined ? {} : { reviewGroupId: body.reviewGroupId?.trim() || null }),
+          ...(body.privateForwardGroupId === undefined ? {} : { privateForwardGroupId: body.privateForwardGroupId?.trim() || null }),
+          ...(bot.platform === "personal_qq" && body.guildId !== undefined ? { qqUin: BigInt(body.guildId) } : {}),
+          ...(nextOnebotQq !== null ? { qqUin: nextOnebotQq } : {}),
+          ...(isQqForumPlatform(bot.platform) && body.channelId !== undefined ? { reviewGroupId: body.channelId } : {}),
           ...(bot.platform === "official_qq" && body.officialAppId !== undefined ? { qqUin: BigInt(body.officialAppId), officialAppId: body.officialAppId } : {}),
           ...(bot.platform === "official_qq" && body.officialAppSecret !== undefined ? { officialAppSecret: encryptJson(body.officialAppSecret) } : {}),
+          ...(bot.platform === "personal_qq" && body.personalQqToken !== undefined ? { personalQqToken: encryptJson({ token: body.personalQqToken.trim() }) } : {}),
           ...(bot.platform === "onebot" && body.reviewNotificationEnabled !== undefined ? { reviewNotificationEnabled: body.reviewNotificationEnabled } : {}),
           ...(bot.platform === "onebot" && body.reviewQueueAutoReminderEnabled !== undefined ? { reviewQueueAutoReminderEnabled: body.reviewQueueAutoReminderEnabled } : {}),
           ...(bot.platform === "onebot" && body.reviewQueueReminderThresholdHours !== undefined ? { reviewQueueReminderThresholdHours: body.reviewQueueReminderThresholdHours } : {}),
@@ -1078,17 +1198,22 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       oneBot?.handleBotEnabled(bot.id);
     }
 
+    const { officialAppSecret, personalQqToken, ...settings } = body;
     await writeAuditLog({
       tenantId: context.selectedTenant.id,
       actorId: context.user.id,
       action: "bot_account.update",
       targetType: "bot_account",
       targetId: bot.id,
-      detail: body,
+      detail: {
+        ...settings,
+        ...(officialAppSecret ? { officialAppSecretUpdated: true } : {}),
+        ...(personalQqToken ? { personalQqTokenUpdated: true } : {}),
+      },
     });
 
     return {
-      bot: toBotAccount(updated, updated.platform === "official_qq" ? { online: updated.enabled, connectionCount: updated.enabled ? 1 : 0 } : oneBot?.getBotConnectionStatus(updated.qqUin.toString(), updated.id)),
+      bot: toBotAccount(updated, isQqForumPlatform(updated.platform) ? { online: updated.enabled, connectionCount: updated.enabled ? 1 : 0 } : oneBot?.getBotConnectionStatus(updated.qqUin.toString(), updated.id)),
     };
   });
 
@@ -1292,7 +1417,6 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       detail: {
         platform: bot.platform,
         qqUin: bot.qqUin.toString(),
-        appId: bot.officialAppId,
         displayName: bot.displayName,
         publishTargetCount: bot.publishTargets.length,
       },
@@ -1352,11 +1476,11 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       data: {
         tenantId: context.selectedTenant.id,
         botAccountId: botAccount.id,
-        type: botAccount.platform === "official_qq" ? "qq_channel_forum" : "qzone",
+        type: isQqForumPlatform(botAccount.platform) ? "qq_channel_forum" : "qzone",
         displayName: body.displayName,
         enabled: body.enabled,
         required: body.required,
-        publishDelaySeconds: botAccount.platform === "official_qq" ? 0 : body.publishDelaySeconds,
+        publishDelaySeconds: body.publishDelaySeconds ?? 0,
         qzoneRefreshMode: body.qzoneRefreshMode,
       },
       include: {
@@ -1439,8 +1563,8 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       ...(body.displayName === undefined ? {} : { displayName: body.displayName }),
       ...(body.enabled === undefined ? {} : { enabled: body.enabled }),
       ...(body.required === undefined ? {} : { required: body.required }),
+      ...(body.publishDelaySeconds === undefined ? {} : { publishDelaySeconds: body.publishDelaySeconds }),
       ...(target.type === "qq_channel_forum" ? {} : {
-        ...(body.publishDelaySeconds === undefined ? {} : { publishDelaySeconds: body.publishDelaySeconds }),
         ...(body.qzoneRefreshMode === undefined ? {} : { qzoneRefreshMode: body.qzoneRefreshMode }),
       }),
       ...(body.failurePolicy === undefined ? {} : { failurePolicy: body.failurePolicy }),
@@ -1529,14 +1653,21 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       return reply.code(404).send({ message: "发布记录不存在" });
     }
 
-    const { attempt: updated, nextRunAt } = await schedulePublishAttempt({
-      tenantId: context.selectedTenant.id,
-      postId: attempt.postId,
-      publishTargetId: attempt.publishTargetId,
-      botAccountId: attempt.publishTarget.botAccountId,
-      intervalSeconds: attempt.publishTarget.publishDelaySeconds,
-      excludeAttemptId: attempt.id,
-      resetAttempt: true,
+    const { attempt: updated, nextRunAt } = await prisma.$transaction(async (tx) => {
+      // SQLite obtains its write lock before any read within the transaction.
+      await lockPublishQuota(tx, context.selectedTenant.id);
+      const quotaPostIds = await quotaReservationPostIdsForAttempt(tx, attempt);
+      const quotaAt = (await reserveTenantPublishQuota(tx, context.selectedTenant.id, quotaPostIds)).reduce<Date | null>((latest, slot) => slot && (!latest || slot > latest) ? slot : latest, null);
+      return schedulePublishAttemptInTransaction(tx, {
+        tenantId: context.selectedTenant.id,
+        postId: attempt.postId,
+        publishTargetId: attempt.publishTargetId,
+        botAccountId: attempt.publishTarget.botAccountId,
+        intervalSeconds: attempt.publishTarget.publishDelaySeconds,
+        excludeAttemptId: attempt.id,
+        resetAttempt: true,
+        quotaAt: quotaAt ?? null,
+      });
     });
     enqueueAttempt(queue, updated.tenantId, updated.id, nextRunAt);
 
@@ -1578,6 +1709,11 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       return reply.code(503).send({ message: "OneBot 运行时不可用" });
     }
 
+    const notifyEnabled = await readTenantFollowedPostCommentNotifyEnabled(prisma, context.selectedTenant.id);
+    if (!notifyEnabled) {
+      return reply.code(400).send({ message: "墙面设置中已关闭「关注稿件评论通知」，开启后才能推送摘要" });
+    }
+
     const result = await pushFollowedPostCommentDigestForPost(post.id, oneBot, app.log);
 
     await writeAuditLog({
@@ -1586,12 +1722,14 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       action: "post.comment_digest.push",
       targetType: "post",
       targetId: post.id,
+      detail: { follows: result.follows, pushed: result.pushed, uncertain: result.uncertain },
     });
 
     return {
       ok: true,
       follows: result.follows,
       pushed: result.pushed,
+      uncertain: result.uncertain,
     };
   });
 }
@@ -1692,9 +1830,11 @@ function toBotAccount(
     qqUin: bigint;
     officialAppId: string | null;
     officialAppSecret: Prisma.JsonValue | null;
+    personalQqToken: Prisma.JsonValue | null;
     displayName: string;
     enabled: boolean;
     reviewGroupId: string | null;
+    privateForwardGroupId: string | null;
     reviewNotificationEnabled: boolean;
     reviewQueueAutoReminderEnabled: boolean;
     reviewQueueReminderThresholdHours: number;
@@ -1748,9 +1888,11 @@ function toBotAccount(
     qqUin: bot.qqUin.toString(),
     officialAppId: bot.officialAppId,
     officialAppSecretConfigured: bot.officialAppSecret !== null,
+    personalQqTokenConfigured: bot.personalQqToken !== null,
     displayName: bot.displayName,
     enabled: bot.enabled,
     reviewGroupId: bot.reviewGroupId,
+    privateForwardGroupId: bot.privateForwardGroupId,
     reviewNotificationEnabled: bot.reviewNotificationEnabled,
     reviewQueueAutoReminderEnabled: bot.reviewQueueAutoReminderEnabled,
     reviewQueueReminderThresholdHours: bot.reviewQueueReminderThresholdHours,
@@ -1919,13 +2061,12 @@ function toPublishAttempt(attempt: {
     botAccount: {
       platform: string;
       qqUin: bigint;
-      officialAppId: string | null;
       reviewGroupId: string | null;
       displayName: string;
     };
   };
 }) {
-  const isOfficialQq = attempt.publishTarget.botAccount.platform === "official_qq";
+  const isForum = isQqForumPlatform(attempt.publishTarget.botAccount.platform);
   return {
     id: attempt.id,
     status: attempt.status,
@@ -1943,16 +2084,15 @@ function toPublishAttempt(attempt: {
       botAccount: {
         platform: attempt.publishTarget.botAccount.platform,
         qqUin: attempt.publishTarget.botAccount.qqUin.toString(),
-        officialAppId: attempt.publishTarget.botAccount.officialAppId,
         reviewGroupId: attempt.publishTarget.botAccount.reviewGroupId,
         displayName: attempt.publishTarget.botAccount.displayName,
       },
     },
     platform: attempt.publishTarget.botAccount.platform,
-    destinationLabel: isOfficialQq ? "QQ 频道论坛" : "QQ 空间",
-    destinationId: isOfficialQq ? attempt.publishTarget.botAccount.reviewGroupId : attempt.publishTarget.botAccount.qqUin.toString(),
-    externalIdLabel: isOfficialQq ? "频道帖子 ID / 任务 ID" : "外部 ID",
-    qzoneTidLabel: isOfficialQq ? "频道帖子 ID" : "QZone TID",
+    destinationLabel: isForum ? "QQ 频道论坛" : "QQ 空间",
+    destinationId: isForum ? attempt.publishTarget.botAccount.reviewGroupId : attempt.publishTarget.botAccount.qqUin.toString(),
+    externalIdLabel: attempt.publishTarget.botAccount.platform === "official_qq" ? "频道帖子 ID / 任务 ID" : isForum ? "频道帖子 ID" : "外部 ID",
+    qzoneTidLabel: isForum ? "频道帖子 ID" : "QZone TID",
     post: {
       id: attempt.post.id,
       displayId: attempt.post.displayId,

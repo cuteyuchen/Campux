@@ -5,9 +5,12 @@ import {
   isAmbiguousQZonePublishTimeout,
   parseQZoneCommentList,
   parseQZoneEmotionMetricsPayload,
+  publishQZoneEmotionComment,
+  QZoneCommentPublishError,
   qzoneFetchWithTimeout,
   qzonePublishRequestTimeoutMs,
   redactQZoneRequestBodyForLog,
+  replyQZoneEmotionComment,
 } from "./qzone";
 
 describe("qzone publish request timeout", () => {
@@ -248,6 +251,68 @@ describe("qzone comment list parsing", () => {
     expect(comments[0].replies[0].images).toEqual(["https://photogzmaz.photo.store.qq.com/psc?/reply.jpg"]);
   });
 
+  test("extracts comment id from tid field (real msgdetail_v6 responses)", () => {
+    const comments = parseQZoneCommentList({
+      code: 0,
+      commentlist: [
+        {
+          tid: 1,
+          uin: 1623746337,
+          name: "好好学地理",
+          content: "测试评论",
+          create_time: 1779608247,
+          list_3: [
+            {
+              tid: 2,
+              uin: 2777262813,
+              name: "纯真FIN",
+              content: "回复",
+              create_time: 1779615643,
+            },
+          ],
+        },
+        {
+          tid: 3,
+          uin: 2040347161,
+          name: "攻玉",
+          content: "第二条",
+          create_time: 1779609000,
+        },
+      ],
+    });
+    expect(comments).toHaveLength(2);
+    expect(comments[0].id).toBe("1");
+    expect(comments[0].replies[0].id).toBe("2");
+    expect(comments[1].id).toBe("3");
+  });
+
+  test("extracts comment id when the response includes it", () => {
+    const comments = parseQZoneCommentList({
+      code: 0,
+      commentlist: [
+        {
+          id: "bf7d2f8e5a6b3c4d9e0f1a2b",
+          uin: 2040347161,
+          name: "攻玉",
+          content: "支持删除",
+          create_time: 1779608247,
+          list_3: [
+            {
+              id: "c0ffee00deadbeefcafebabe01020304",
+              uin: 2777262813,
+              name: "纯真FIN",
+              content: "回复",
+              create_time: 1779615643,
+            },
+          ],
+        },
+      ],
+    });
+    expect(comments).toHaveLength(1);
+    expect(comments[0].id).toBe("bf7d2f8e5a6b3c4d9e0f1a2b");
+    expect(comments[0].replies[0].id).toBe("c0ffee00deadbeefcafebabe01020304");
+  });
+
   test("returns empty array when no commentlist", () => {
     expect(parseQZoneCommentList({ code: 0 })).toEqual([]);
   });
@@ -307,5 +372,140 @@ describe("qzone emotion metric parsing (qz_opcnt2 appid=311 newdata)", () => {
     expect(() =>
       parseQZoneEmotionMetricsPayload({ code: 0, data: [{ current: { cntdata: { like: 1 } } }] }),
     ).toThrow("newdata");
+  });
+});
+
+describe("qzone comment publish/reply integration", () => {
+  const cookies = { uin: "o0123456789", p_skey: "test-p-skey" };
+
+  async function withMockFetch(fetcher: typeof fetch, run: () => Promise<void>) {
+    const original = globalThis.fetch;
+    globalThis.fetch = fetcher;
+    try {
+      await run();
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  test("publishes top-level comment to re_feeds with topicId and atUin", async () => {
+    let capturedUrl = "";
+    let capturedBody = new URLSearchParams();
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedBody = init?.body as URLSearchParams;
+      return new Response(JSON.stringify({ code: 0, message: "succ", commentId: "cmp-1" }), { status: 200 });
+    }) as typeof fetch;
+
+    await withMockFetch(fetcher, async () => {
+      const result = await publishQZoneEmotionComment({
+        targetName: "墙号A",
+        externalId: "tid-1",
+        content: "@小明 测试评论",
+        atUin: "10001",
+        cookies,
+      });
+      expect(capturedUrl).toContain("emotion_cgi_re_feeds");
+      expect(capturedUrl).toContain("g_tk=");
+      expect(capturedBody.get("topicId")).toBe("123456789_tid-1__1");
+      expect(capturedBody.get("hostUin")).toBe("123456789");
+      expect(capturedBody.get("content")).toBe("@小明 测试评论");
+      expect(capturedBody.get("atUin")).toBe("10001");
+      expect(result.commentId).toBe("cmp-1");
+      expect(result.viaAt).toBe(true);
+    });
+  });
+
+  test("classifies at rejection from non-zero response message", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ code: -10001, message: "不可@非好友" }), { status: 200 })) as typeof fetch;
+    await withMockFetch(fetcher, async () => {
+      try {
+        await publishQZoneEmotionComment({
+          targetName: "墙号A",
+          externalId: "tid-1",
+          content: "@小明 测试",
+          atUin: "10001",
+          cookies,
+        });
+        throw new Error("should have thrown");
+      } catch (error) {
+        expect(error).toBeInstanceOf(QZoneCommentPublishError);
+        expect((error as QZoneCommentPublishError).kind).toBe("at_rejected");
+      }
+    });
+  });
+
+  test("replies to a comment via addreply_ugc with commentId and commentUin", async () => {
+    let capturedUrl = "";
+    let capturedBody = new URLSearchParams();
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedBody = init?.body as URLSearchParams;
+      return new Response(JSON.stringify({ code: 0, message: "succ", data: { tid: "reply-1" } }), { status: 200 });
+    }) as typeof fetch;
+
+    await withMockFetch(fetcher, async () => {
+      const result = await replyQZoneEmotionComment({
+        targetName: "墙号A",
+        externalId: "tid-1",
+        content: "@原评论者 小明：回复",
+        atUin: "10001",
+        replyToCommentId: "parent-1",
+        replyToCommentUin: "20002",
+        cookies,
+      });
+      expect(capturedUrl).toContain("emotion_cgi_addreply_ugc");
+      expect(capturedBody.get("commentId")).toBe("parent-1");
+      expect(capturedBody.get("commentUin")).toBe("20002");
+      expect(capturedBody.get("topicId")).toBe("123456789_tid-1__1");
+      expect(result.commentId).toBe("reply-1");
+    });
+  });
+
+  test("throws auth error without calling fetch when cookies or p_skey missing", async () => {
+    let calls = 0;
+    const fetcher = (async () => {
+      calls += 1;
+      return new Response("{}");
+    }) as typeof fetch;
+    await withMockFetch(fetcher, async () => {
+      await expect(publishQZoneEmotionComment({ targetName: "墙号A", externalId: "tid-1", content: "x", cookies: { uin: "123" } })).rejects.toThrow("p_skey");
+      await expect(publishQZoneEmotionComment({ targetName: "墙号A", externalId: "tid-1", content: "x", cookies: null })).rejects.toThrow("cookies");
+      expect(calls).toBe(0);
+    });
+  });
+
+  test("classifies generic rejection", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ code: -3000, message: "操作过于频繁" }), { status: 200 })) as typeof fetch;
+    await withMockFetch(fetcher, async () => {
+      try {
+        await publishQZoneEmotionComment({ targetName: "墙号A", externalId: "tid-1", content: "x", cookies });
+        throw new Error("should have thrown");
+      } catch (error) {
+        expect(error).toBeInstanceOf(QZoneCommentPublishError);
+        expect((error as QZoneCommentPublishError).kind).toBe("rejected");
+      }
+    });
+  });
+
+  test("does not treat messages containing 成功 inside a negative phrase as success", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ message: "发布不成功" }), { status: 200 })) as typeof fetch;
+    await withMockFetch(fetcher, async () => {
+      try {
+        await publishQZoneEmotionComment({ targetName: "墙号A", externalId: "tid-1", content: "x", cookies });
+        throw new Error("should have thrown");
+      } catch (error) {
+        expect(error).toBeInstanceOf(QZoneCommentPublishError);
+        expect((error as QZoneCommentPublishError).kind).toBe("unknown");
+      }
+    });
+  });
+
+  test("accepts explicit positive success messages without a numeric code", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ message: "操作成功" }), { status: 200 })) as typeof fetch;
+    await withMockFetch(fetcher, async () => {
+      const result = await publishQZoneEmotionComment({ targetName: "墙号A", externalId: "tid-1", content: "x", cookies });
+      expect(result.commentId).toBeNull();
+    });
   });
 });

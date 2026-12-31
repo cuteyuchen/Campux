@@ -3,27 +3,31 @@ import { randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import type { CampuxConfig } from "@campux/config";
-import { TransactionIsolationLevel, isPrismaKnownRequestError } from "@campux/db";
+import { TransactionIsolationLevel, isTransactionSerializationFailure } from "@campux/db";
 import { getStorageDriver } from "@campux/integrations";
 import { renderPostCard } from "@campux/render";
-import { hasTenantRole, requireReadyTenant, requireTenantContext } from "../lib/auth";
+import { getSessionContext, hasTenantRole, requireReadyTenant, requireTenantContext } from "../lib/auth";
+import { assertTenantLogoUpload } from "../lib/tenant-logo-upload";
 import { toPostListItem } from "../lib/posts";
-import { buildPublishedFeed, filterPublishedFeedByTag, type BatchFeedInput, type RawFeedPost, type SingleFeedInput } from "../lib/published-feed";
+import { buildPublishedFeed, filterPublishedFeedByTag, withAttemptFallbackMetrics, type BatchFeedInput, type RawFeedPost, type SingleFeedInput } from "../lib/published-feed";
 import { serializeAssignedPostTags } from "../lib/post-tags";
 import { parsePostDisplayIdFilter } from "../lib/post-display-id-filter";
 import { prisma } from "../lib/prisma";
 import { readTenantPendingPostLimit, readTenantImageCompression, readTenantPublishMode } from "../lib/tenant-metadata";
 import type { PluginRegistry } from "@campux/plugin";
+import { isTenantRuntimeActiveStatus } from "../lib/tenant-runtime";
 import { lockActiveTenantRuntime } from "../lib/tenant-runtime-lease";
 import {
   buildImageSourceSizeErrorMessage,
   buildVideoGifFfmpegArgs,
   convertedVideoGifSizeErrorMessage,
   createConvertedGifClaim,
+  detectRasterImageMime,
   hasGifSignature,
   imageStorageHardMaxBytes,
+  isAllowedPostImageMime,
   isAttachmentOrderCompatible,
   isTrustedConvertedGifUrl,
   readResponseBufferWithLimit,
@@ -37,14 +41,31 @@ import {
   validateProcessedImageSize,
 } from "../lib/image-upload-policy";
 import { writeAuditLog } from "../lib/audit";
-import { compressImageBuffer, uploadAttachmentBytes, deleteAttachmentObjects, type PostAttachment } from "../lib/attachments";
-import { detectPostInjection, validateRemoteGifUrls, createAutoBan } from "../lib/sanitize";
+import {
+  compressImageBuffer,
+  decideUploadAccess,
+  deleteAttachmentObjects,
+  extractPostImageKey,
+  parseTenantIdFromUploadKey,
+  uploadAttachmentBytes,
+  type PostAttachment,
+} from "../lib/attachments";
+import { detectPostInjection, validateRemoteGifUrls, createAutoBan, validateBgColor, validateTextColor, validateFont } from "../lib/sanitize";
 import { formatBanNotify } from "../lib/bot-messages";
 import { readSvgAvatarDataUrl } from "../lib/svg-avatars";
+import { readTenantPluginConfig } from "../lib/tenant-plugin-config";
+import type { TenantPluginConfig } from "../lib/tenant-plugin-config";
+import {
+  disabledPresentationPluginGates,
+  presentationPluginGatesFrom,
+  stripDisabledPresentationFields,
+  type PresentationPluginGates,
+} from "../lib/presentation-plugins";
 import type { EventBus } from "@campux/plugin";
 import type { RuntimeQueue } from "../runtime/queue";
 import type { OneBotRuntime } from "../runtime/onebot";
 import { autoTagPost } from "../runtime/post-tagging";
+import { assessPostForReview } from "../runtime/post-review";
 import { verifyPublicForumMediaSignature } from "../lib/public-forum-media";
 import { getServerSigningSecret } from "../lib/server-signing-secret";
 import {
@@ -67,6 +88,22 @@ const publicForumMediaQuerySchema = fileQuerySchema.extend({
   expires: z.coerce.number().int().positive(),
   signature: z.string().min(1),
 });
+
+/**
+ * 该 key 若是所属墙当前配置的 Logo，返回它（供匿名分支判定）。
+ * 只服务 post-image 的匿名分支，私有上传（稿件图等）仍然要求登录。
+ */
+async function resolveTenantLogoKey(key: string): Promise<string | null> {
+  const tenantId = parseTenantIdFromUploadKey(key);
+  if (!tenantId) {
+    return null;
+  }
+  const record = await prisma.tenantMetadata.findUnique({
+    where: { tenantId_key: { tenantId, key: "logo_url" } },
+    select: { value: true },
+  });
+  return extractPostImageKey(typeof record?.value === "string" ? record.value : "");
+}
 
 const postParamsSchema = z.object({
   id: z.string().min(1),
@@ -120,18 +157,6 @@ export function sanitizeUploadExtension(fileName: string | undefined): string {
   return raw.replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "bin";
 }
 
-const IMAGE_MIME_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/gif",
-  "image/webp",
-  "image/heic",
-  "image/heif",
-  "image/bmp",
-  "image/tiff",
-  "image/svg+xml",
-]);
-
 const VIDEO_CONVERT_MIME_TYPES = new Set([
   "video/mp4",
   "video/webm",
@@ -141,14 +166,12 @@ const VIDEO_CONVERT_MIME_TYPES = new Set([
   "video/3gpp",
 ]);
 
-function isAllowedImageType(contentType: string): boolean {
-  return IMAGE_MIME_TYPES.has(contentType);
-}
-
 function isConvertibleVideoType(contentType: string): boolean {
   return VIDEO_CONVERT_MIME_TYPES.has(contentType);
 }
 
+const MAX_TAGS_PER_POST = 5;
+const MAX_PENDING_TAGS_PER_POST = 5;
 const VIDEO_SIZE_CAP = 15 * 1024 * 1024;
 const REMOTE_VIDEO_SIZE_CAP = VIDEO_SIZE_CAP;
 const MAX_VIDEO_DURATION_SEC = 60;
@@ -388,14 +411,84 @@ function isMultipartLimitError(error: unknown): boolean {
     && multipartLimitErrorCodes.has(String(error.code)));
 }
 
-function isTransactionSerializationFailure(value: unknown) {
-  return isPrismaKnownRequestError(value) && value.code === "P2034";
+function isMultipartContentTypeError(error: unknown): boolean {
+  return Boolean(error
+    && typeof error === "object"
+    && "code" in error
+    && error.code === "FST_INVALID_MULTIPART_CONTENT_TYPE");
+}
+
+/**
+ * 回放已存储的图片：统一 nosniff；只有字节确实是位图才内联。
+ * 存储里的 Content-Type 不可信（OneBot 会原样保存远端 image/*，历史附件可能没有类型），
+ * SVG/XML 等文档一旦被当作图片内联，就是同源 XSS。
+ */
+export function storedImageResponseHeaders(bytes: Uint8Array): { headers: Record<string, string>; cacheable: boolean } {
+  const mime = detectRasterImageMime(bytes);
+  if (mime) {
+    return {
+      headers: {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Type": mime,
+      },
+      cacheable: true,
+    };
+  }
+  return {
+    headers: {
+      "X-Content-Type-Options": "nosniff",
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": "attachment; filename=\"image\"",
+      "Cache-Control": "no-store",
+    },
+    cacheable: false,
+  };
+}
+
+/** 返回 true 表示可以按图片缓存，调用方自行补 Cache-Control。 */
+function applyStoredImageHeaders(reply: FastifyReply, bytes: Uint8Array): boolean {
+  const { headers, cacheable } = storedImageResponseHeaders(bytes);
+  for (const [name, value] of Object.entries(headers)) {
+    reply.header(name, value);
+  }
+  return cacheable;
+}
+
+/**
+ * 投稿样式类插件的开关与颜色预设。读取失败按全部关闭处理：宁可少一个样式，
+ * 也不要出现"插件关了还生效"。
+ */
+type PresentationPluginState = {
+  gates: PresentationPluginGates;
+  colorSelection: TenantPluginConfig["colorSelection"];
+};
+
+const emptyColorSelection: TenantPluginConfig["colorSelection"] = {
+  enabled: false,
+  backgroundColors: [],
+  textColors: [],
+};
+
+/** 读取样式类插件开关与颜色预设；读不到配置时全部按关闭处理（fail-closed）。 */
+async function readPresentationPluginState(tenantId: string): Promise<PresentationPluginState> {
+  try {
+    const config = await readTenantPluginConfig(prisma, tenantId);
+    return {
+      gates: presentationPluginGatesFrom(config),
+      colorSelection: config.colorSelection,
+    };
+  } catch {
+    return {
+      gates: disabledPresentationPluginGates,
+      colorSelection: emptyColorSelection,
+    };
+  }
 }
 
 export function registerPostRoutes(
   app: FastifyInstance,
   config: CampuxConfig,
-  _queue: RuntimeQueue,
+  queue: RuntimeQueue,
   oneBot?: OneBotRuntime,
   pluginRegistry?: PluginRegistry,
 ) {
@@ -413,22 +506,40 @@ export function registerPostRoutes(
     if (!object) {
       return reply.code(404).send({ message: "图片不存在" });
     }
-    if (object.contentType) {
-      reply.header("Content-Type", object.contentType);
+    if (applyStoredImageHeaders(reply, object.bytes)) {
+      reply.header("Cache-Control", "public, max-age=3600");
     }
-    reply.header("Cache-Control", "public, max-age=3600");
     return reply.send(Buffer.from(object.bytes));
   });
 
   app.get("/api/uploads/post-image", async (request, reply) => {
-    const context = await requireTenantContext(request, reply);
     const query = fileQuerySchema.parse(request.query);
-    const allowedPrefixes = [
-      `tenants/${context.selectedTenant.id}/uploads/`,
-      `tenants/${context.selectedTenant.id}/legacy/`,
-    ];
-    if (!allowedPrefixes.some((prefix) => query.key.startsWith(prefix))) {
-      return reply.code(403).send({ message: "没有访问该图片的权限" });
+    // 这个接口同时承载私有的稿件图与公开的墙品牌图，所以鉴权不能一刀切：
+    // 登录页、无痕窗口要在未登录状态下渲染墙 Logo。
+    // 会话解析失败（如过期会话已被并发请求删除）按匿名处理，别让 Logo 请求 500。
+    const context = await getSessionContext(request).catch(() => null);
+    const selectedTenant = context?.selectedTenant && context.selectedMembership ? context.selectedTenant : null;
+    if (selectedTenant) {
+      // 与 requireTenantContext 一致的访问门槛：封禁 / 待改密 / 暂停归档的墙不能读私有附件。
+      if (!isTenantRuntimeActiveStatus(selectedTenant.status)) {
+        return reply.code(403).send({ message: "校园墙已暂停或归档，请联系系统运维恢复后再操作" });
+      }
+      if (context?.activeBan) {
+        return reply.code(403).send({ message: `账号已被封禁：${context.activeBan.comment}` });
+      }
+      if (context?.user.passwordChangeRequired) {
+        return reply.code(403).send({ message: "请先修改初始密码" });
+      }
+    }
+    const tenantId = selectedTenant?.id ?? null;
+    const decision = decideUploadAccess({
+      key: query.key,
+      tenantId,
+      // 仅匿名请求需要查 Logo 归属，登录用户走租户前缀校验。
+      logoKey: tenantId ? null : await resolveTenantLogoKey(query.key),
+    });
+    if (!decision.allow) {
+      return reply.code(decision.status).send({ message: decision.message });
     }
 
     const storage = getStorageDriver(config);
@@ -437,10 +548,15 @@ export function registerPostRoutes(
       return reply.code(404).send({ message: "图片不存在" });
     }
 
-    if (object.contentType) {
-      reply.header("Content-Type", object.contentType);
+    if (!tenantId) {
+      // 匿名只能拿到图片类 Logo：即使 logo_url 被指到别的文件，也不给脚本类内容开匿名口子。
+      if (!assertTenantLogoUpload({ contentType: object.contentType ?? "application/octet-stream", size: 0 }).ok) {
+        return reply.code(404).send({ message: "图片不存在" });
+      }
     }
-    reply.header("Cache-Control", "private, max-age=3600");
+    if (applyStoredImageHeaders(reply, object.bytes)) {
+      reply.header("Cache-Control", decision.cacheControl);
+    }
     return reply.send(Buffer.from(object.bytes));
   });
 
@@ -569,6 +685,7 @@ export function registerPostRoutes(
     let bgColor: string | null = null;
     let textColor: string | null = null;
     let font: string | null = null;
+    let pendingTagNames: string[] = [];
     const staged: PostAttachment[] = [];
     const remoteGifClaims: Array<{ url: string; proof: string }> = [];
     let attachmentOrder: AttachmentOrderKind[] | null = null;
@@ -580,10 +697,10 @@ export function registerPostRoutes(
         limits: {
           fieldNameSize: 64,
           fieldSize: 32 * 1024,
-          fields: 12,
+          fields: 13,
           files: 9,
           headerPairs: 32,
-          parts: 21,
+          parts: 22,
           fileSize: Math.max(REMOTE_VIDEO_SIZE_CAP, imageUploadLimits.sourceMaxBytes),
         },
       })) {
@@ -608,6 +725,8 @@ export function registerPostRoutes(
             textColor = String(part.value ?? "") || null;
           } else if (part.fieldname === "font") {
             font = String(part.value ?? "") || null;
+          } else if (part.fieldname === "pendingTagNames") {
+            pendingTagNames = String(part.value ?? "").split(",").map((value) => value.trim()).filter(Boolean);
           } else if (part.fieldname === "attachmentOrder") {
             try {
               const parsed = JSON.parse(String(part.value ?? "[]"));
@@ -672,7 +791,7 @@ export function registerPostRoutes(
 
         const mime = part.mimetype || "application/octet-stream";
 
-        if (!isAllowedImageType(mime) && !isConvertibleVideoType(mime)) {
+        if (!isAllowedPostImageMime(mime) && !isConvertibleVideoType(mime)) {
           part.file.destroy();
           throw {
             status: 415,
@@ -830,8 +949,44 @@ export function registerPostRoutes(
         };
       }
 
-      // 注入检测：XSS、CSS、代码、CQ 码
-      const injectionResult = detectPostInjection({ text, bgColor, textColor, font });
+      // 样式字段受预设插件控制：先按开关剥离（插件关闭时服务端一律丢弃，避免旧草稿、
+      // 缓存的前端包或构造的请求把已关闭的效果带进新稿件），再校验取值。
+      const presentationState = await readPresentationPluginState(context.selectedTenant.id);
+      ({ anonymousAvatar, bgColor, textColor, font, pendingTagNames } = stripDisabledPresentationFields(
+        { anonymousAvatar, bgColor, textColor, font, pendingTagNames },
+        presentationState.gates,
+      ));
+
+      // 颜色只接受旧版语义名称或本墙当前配置的预设值，字体只接受内置字体。
+      // 预设可能被管理员随时调整或删除，旧页面提交了失效选项按 400 提示刷新，
+      // 不走注入自动封禁（否则正常选色会直接封号 24 小时）。
+      if (bgColor && !validateBgColor(
+        bgColor,
+        presentationState.colorSelection.backgroundColors.map((preset) => preset.value),
+      )) {
+        throw {
+          status: 400,
+          message: "背景色选项已失效，请刷新页面后重试",
+        };
+      }
+      if (textColor && !validateTextColor(
+        textColor,
+        presentationState.colorSelection.textColors.map((preset) => preset.value),
+      )) {
+        throw {
+          status: 400,
+          message: "文字色选项已失效，请刷新页面后重试",
+        };
+      }
+      if (font && !validateFont(font)) {
+        throw {
+          status: 400,
+          message: "字体选项无效，请刷新页面后重试",
+        };
+      }
+
+      // 注入检测：XSS、CSS、代码、CQ 码（样式字段已在上方按白名单校验，这里只看正文）
+      const injectionResult = detectPostInjection({ text });
       if (injectionResult.detected) {
         // 自动封禁一天
         await createAutoBan({
@@ -1057,6 +1212,9 @@ export function registerPostRoutes(
       if (publishMode.mode !== "accumulate") {
         publishImmediately = false;
       }
+      const parsedPendingTagNames = Array.isArray(pendingTagNames)
+        ? [...new Set(pendingTagNames.filter((name): name is string => typeof name === "string" && name.trim().length > 0))].slice(0, MAX_PENDING_TAGS_PER_POST)
+        : [];
 
       // Create post and consume converted-GIF claims in one transaction with retry logic.
       // A stable candidate ID lets us reconcile a lost commit acknowledgement safely.
@@ -1135,6 +1293,7 @@ export function registerPostRoutes(
                   font: font || null,
                   attachments: staged,
                   status: initialStatus,
+                  pendingTags: parsedPendingTagNames.length > 0 ? parsedPendingTagNames.join(",") : null,
                   logs: {
                     create: {
                       tenantId: context.selectedTenant.id,
@@ -1145,6 +1304,7 @@ export function registerPostRoutes(
                   },
                 },
               });
+
               return tx.post.findUniqueOrThrow({
                 where: { id: created.id },
                 include: {
@@ -1155,16 +1315,20 @@ export function registerPostRoutes(
                 },
               });
             },
-            { isolationLevel: TransactionIsolationLevel.Serializable },
+            { isolationLevel: TransactionIsolationLevel.Serializable, maxWait: 15_000, timeout: 60_000 },
           );
           break;
         } catch (caught) {
           if (isTransactionSerializationFailure(caught)) {
             if (attempt < 2) {
+              await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 10));
               continue;
             }
+            // 序列化冲突意味着事务必然整体回滚，不存在"已提交但未确认"的分支；
+            // 重试耗尽后向用户隐藏 Prisma 内部错误，只回报限流提示。
             postPersistenceState = "rolled-back";
-            throw caught;
+            request.log.warn({ err: caught }, "post create transaction exhausted serialization retries");
+            throw { status: 503, message: "投稿人数较多，请稍后再试" };
           }
 
           // Reconcile by the stable candidate ID before mapping any domain error.
@@ -1227,6 +1391,9 @@ export function registerPostRoutes(
       }).catch((error) => {
         app.log.warn({ error, postId: post.id }, "failed to auto-tag post");
       });
+      void assessPostForReview({ tenantId: context.selectedTenant.id, postId: post.id, logger: request.log, onAssessmentReady: (readyPostId) => oneBot?.notifyAiReviewAssistance(readyPostId) ?? Promise.resolve() }).catch((error) => {
+        app.log.warn({ error, postId: post.id }, "failed to assess post for AI review");
+      });
 
       // 触发插件事件：稿件创建
       const events = app.pluginEvents as EventBus | undefined;
@@ -1237,7 +1404,7 @@ export function registerPostRoutes(
       });
 
       return {
-        post: toPostListItem(post),
+        post: toPostListItem(post, { keepDeletedComments: hasTenantRole(context.selectedMembership.role, "reviewer") }),
       };
     } catch (err) {
       if (err instanceof PostCreateTransactionOutcomeUnknownError) {
@@ -1260,6 +1427,15 @@ export function registerPostRoutes(
       // Handle errors
       if (isMultipartLimitError(err)) {
         return reply.code(413).send({ message: "投稿附件或字段超过限制" });
+      }
+
+      // 网页端投稿始终以 multipart/form-data 提交；收到非 multipart 请求说明
+      // 请求来自异常客户端或被中间层改写，记录 Content-Type 便于排查。
+      if (isMultipartContentTypeError(err)) {
+        request.log.warn({
+          contentType: request.headers["content-type"],
+        }, "post submission rejected: request is not multipart");
+        return reply.code(400).send({ message: "投稿请求格式异常，请刷新页面后重试" });
       }
 
       if (err instanceof PendingPostLimitError) {
@@ -1400,6 +1576,7 @@ export function registerPostRoutes(
             include: {
               publishAttempt: {
                 select: {
+                  id: true,
                   publishTarget: {
                     select: {
                       displayName: true,
@@ -1437,7 +1614,7 @@ export function registerPostRoutes(
     ]);
 
     return {
-      posts: posts.map(toPostListItem),
+      posts: posts.map((post) => toPostListItem(post, { keepDeletedComments: hasTenantRole(context.selectedMembership.role, "reviewer") })),
       pagination: toPagination(query.page, query.limit, total),
     };
   });
@@ -1465,6 +1642,8 @@ export function registerPostRoutes(
       include: {
         publishAttempt: {
           select: {
+            id: true,
+            status: true,
             publishTarget: {
               select: {
                 displayName: true,
@@ -1520,6 +1699,27 @@ export function registerPostRoutes(
             orderBy: { createdAt: "asc" },
           },
           qzonePostMetrics: metricInclude,
+          publishAttempts: {
+            select: {
+              id: true,
+              status: true,
+              qzoneTid: true,
+              externalId: true,
+              publishTarget: {
+                select: {
+                  type: true,
+                  enabled: true,
+                  displayName: true,
+                  botAccount: {
+                    select: {
+                      displayName: true,
+                      qqUin: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
         orderBy: { updatedAt: "desc" },
       }),
@@ -1546,7 +1746,22 @@ export function registerPostRoutes(
             },
           },
           attempts: {
-            include: { qzonePostMetrics: metricInclude },
+            include: {
+              qzonePostMetrics: metricInclude,
+              publishTarget: {
+                select: {
+                  type: true,
+                  enabled: true,
+                  displayName: true,
+                  botAccount: {
+                    select: {
+                      displayName: true,
+                      qqUin: true,
+                    },
+                  },
+                },
+              },
+            },
           },
         },
         orderBy: { flushedAt: "desc" },
@@ -1559,9 +1774,11 @@ export function registerPostRoutes(
       text: string;
       attachments: unknown;
       anonymous: boolean;
+      authorId: string | null;
       bgColor: string | null;
       textColor: string | null;
       font: string | null;
+      manualPublishUrl?: string | null;
       createdAt: Date;
       author: { displayName: string | null; qqUin: bigint } | null;
       tagAssignments?: Parameters<typeof serializeAssignedPostTags>[0];
@@ -1571,6 +1788,7 @@ export function registerPostRoutes(
       text: post.text,
       attachments: post.attachments,
       anonymous: post.anonymous,
+      authorId: post.authorId,
       bgColor: post.bgColor,
       textColor: post.textColor,
       font: post.font,
@@ -1582,21 +1800,29 @@ export function registerPostRoutes(
     const singles: SingleFeedInput[] = singlePosts.map((post) => ({
       post: toRawPost(post),
       publishedAt: post.updatedAt,
-      metrics: post.qzonePostMetrics,
+      metrics: withAttemptFallbackMetrics(post.qzonePostMetrics, post.publishAttempts),
+      manualPublishUrl: post.manualPublishUrl ?? null,
+      manualPublishedAt: post.manualPublishedAt,
+      hasPublishRecord: post.publishAttempts.some((attempt) => Boolean(attempt.qzoneTid || attempt.externalId)),
+      hasQZoneAttempt: post.publishAttempts.some((attempt) => attempt.publishTarget.type === "qzone" && attempt.publishTarget.enabled),
     }));
 
     const batchInputs: BatchFeedInput[] = batches.map((batch) => {
-      const metrics = batch.attempts.flatMap((attempt) => attempt.qzonePostMetrics);
+      const metrics = withAttemptFallbackMetrics(
+        batch.attempts.flatMap((attempt) => attempt.qzonePostMetrics),
+        batch.attempts,
+      );
       return {
         batchId: batch.id,
         publishedAt: batch.flushedAt ?? batch.updatedAt,
         posts: batch.items.map((item) => toRawPost(item.post)),
         metrics,
+        hasQZoneAttempt: batch.attempts.some((attempt) => attempt.publishTarget.type === "qzone" && attempt.publishTarget.enabled),
       };
     });
 
     let allItems = filterPublishedFeedByTag(
-      buildPublishedFeed({ singles, batches: batchInputs, viewerIsReviewer }),
+      buildPublishedFeed({ singles, batches: batchInputs, viewerIsReviewer, viewerUserId: context.user.id }),
       query.tag,
     );
 
@@ -1624,6 +1850,87 @@ export function registerPostRoutes(
     return {
       items,
       pagination: toPagination(query.page, query.limit, total),
+    };
+  });
+
+  // 手动刷新稿件在 QQ 空间的指标与评论：入队 refreshQZonePostMetric（逐 attempt 去重）。
+  // 与每小时的定时扫描互补，让管理员发布后无需等待即可拉到最新评论（含删除所需的评论 id）。
+  // 批量稿件的多个 post 对应同一条说说，一次性把所有 post id 传进来统一入队。
+  app.post("/api/posts/qzone-metrics/refresh", async (request, reply) => {
+    const context = await requireReadyTenant(request, reply, "admin");
+    const body = z.object({ postIds: z.array(z.string().min(1)).min(1).max(50) }).parse(request.body);
+
+    const posts = await prisma.post.findMany({
+      where: { id: { in: body.postIds }, tenantId: context.selectedTenant.id },
+      select: { id: true, status: true },
+    });
+    const refreshable = posts.filter((post) => post.status === "published" || post.status === "pending_recall");
+    if (refreshable.length === 0) {
+      return reply.code(400).send({ message: "没有可刷新的已发布稿件" });
+    }
+
+    const attempts = await prisma.publishAttempt.findMany({
+      where: {
+        postId: { in: refreshable.map((post) => post.id) },
+        status: "succeeded",
+        qzoneTid: { not: null },
+        publishTarget: { type: "qzone", enabled: true, botAccount: { enabled: true } },
+      },
+      select: { id: true },
+    });
+    if (attempts.length === 0) {
+      return reply.code(400).send({ message: "这些稿件没有可刷新的 QZone 发布记录" });
+    }
+
+    let enqueued = 0;
+    const runAt = new Date();
+    for (const attempt of attempts) {
+      const dedupeKey = `refreshQZonePostMetric:${attempt.id}`;
+      const queued = queue.enqueueUnique(
+        {
+          name: "refreshQZonePostMetric",
+          tenantId: context.selectedTenant.id,
+          payload: { attemptId: attempt.id, force: true },
+          runAt,
+        },
+        dedupeKey,
+      );
+      if (queued) {
+        enqueued += 1;
+        continue;
+      }
+      // 同一 attempt 已有排队任务时不能直接重复入队：把既有任务升级为强制刷新
+      // 并提前到本次请求的执行时间，否则它会按原 payload / 计划运行，手动刷新落空。
+      if (queue.updateQueued(dedupeKey, { payload: { attemptId: attempt.id, force: true }, runAt })) {
+        enqueued += 1;
+      }
+    }
+    return { enqueued, total: attempts.length, attemptIds: attempts.map((attempt) => attempt.id) };
+  });
+
+  // 轮询刷新任务是否还在队列 / 处理中：避免用 metric.checkedAt 判断完成
+  // （原子 claim 会先改写 checkedAt，此时 QZone 请求尚未返回，评论还是旧快照）。
+  app.get("/api/posts/qzone-metrics/refresh-status", async (request, reply) => {
+    const context = await requireReadyTenant(request, reply, "admin");
+    const query = z.object({ attemptIds: z.string().min(1).max(50_000) }).parse(request.query ?? {});
+    const attemptIds = Array.from(new Set(
+      query.attemptIds.split(",").map((value) => value.trim()).filter(Boolean),
+    ));
+    if (attemptIds.length === 0) {
+      return { pendingAttemptIds: [] };
+    }
+    const foundIds: string[] = [];
+    for (let index = 0; index < attemptIds.length; index += 200) {
+      const chunk = attemptIds.slice(index, index + 200);
+      const attempts = await prisma.publishAttempt.findMany({
+        where: { id: { in: chunk }, tenantId: context.selectedTenant.id },
+        select: { id: true },
+      });
+      foundIds.push(...attempts.map((attempt) => attempt.id));
+    }
+    return {
+      pendingAttemptIds: foundIds
+        .filter((attemptId) => queue.hasPending(`refreshQZonePostMetric:${attemptId}`)),
     };
   });
 
@@ -1662,8 +1969,20 @@ export function registerPostRoutes(
       },
     });
 
+    const customAvatarByShortId = new Map<string, string>();
+    let colorSelection: TenantPluginConfig["colorSelection"] = emptyColorSelection;
+    try {
+      const pluginConfig = await readTenantPluginConfig(prisma, post.tenantId);
+      colorSelection = pluginConfig.colorSelection;
+      for (const item of pluginConfig.anonymousAvatar.items) {
+        if (item.svg) customAvatarByShortId.set(item.id, item.svg);
+      }
+    } catch {
+      // 忽略：找不到插件配置时回退到内置头像与旧版颜色映射
+    }
+
     const anonymousAvatar = post.anonymous && post.anonymousAvatar
-      ? readSvgAvatarDataUrl(post.anonymousAvatar)
+      ? (customAvatarByShortId.get(post.anonymousAvatar) ?? readSvgAvatarDataUrl(post.anonymousAvatar) ?? undefined)
       : undefined;
 
     const bytes = await renderPostCard({
@@ -1679,6 +1998,8 @@ export function registerPostRoutes(
       anonymousAvatar: anonymousAvatar ?? undefined,
       bgColor: post.bgColor ?? null,
       textColor: post.textColor ?? null,
+      bgColorPresets: colorSelection.backgroundColors,
+      textColorPresets: colorSelection.textColors,
       font: post.font ?? null,
       tags: serializeAssignedPostTags(post.tagAssignments).map((tag) => ({ name: tag.name, color: tag.color })),
     });
@@ -1701,6 +2022,19 @@ export function registerPostRoutes(
   app.post("/api/posts/render-preview", async (request, reply) => {
     const context = await requireTenantContext(request, reply);
     const body = renderPreviewBodySchema.parse(request.body);
+    // 预览也遵守插件开关：字体/配色插件关闭时按默认样式渲染，否则预览会给出
+    // 一个投稿时并不会生效的效果。
+    const presentationState = await readPresentationPluginState(context.selectedTenant.id);
+    const previewStyle = stripDisabledPresentationFields(
+      {
+        anonymousAvatar: null,
+        bgColor: body.bgColor ?? null,
+        textColor: body.textColor ?? null,
+        font: body.font ?? null,
+        pendingTagNames: [],
+      },
+      presentationState.gates,
+    );
 
     const previewBot = await prisma.botAccount.findFirst({
       where: {
@@ -1722,17 +2056,19 @@ export function registerPostRoutes(
         text: body.text,
         createdAt: new Date(),
         anonymous: body.anonymous ?? false,
-        anonymousAvatar: undefined,
-        bgColor: body.bgColor ?? null,
-        textColor: body.textColor ?? null,
-        font: body.font ?? null,
+        anonymousAvatar: previewStyle.anonymousAvatar ?? undefined,
+        bgColor: previewStyle.bgColor,
+        textColor: previewStyle.textColor,
+        bgColorPresets: presentationState.colorSelection.backgroundColors,
+        textColorPresets: presentationState.colorSelection.textColors,
+        font: previewStyle.font,
       });
 
       reply.header("Cache-Control", "no-store");
       reply.type("image/jpeg");
       return reply.send(Buffer.from(bytes));
     } catch (err) {
-      app.log.error({ err, font: body.font }, "render-preview failed");
+      app.log.error({ err, font: previewStyle.font }, "render-preview failed");
       return reply.code(500).send({ message: "渲染预览失败，请稍后重试" });
     }
   });
@@ -1755,29 +2091,35 @@ export function registerPostRoutes(
       return reply.code(409).send({ message: "只有待审核稿件可以取消" });
     }
 
-    const updated = await prisma.post.update({
-      where: {
-        id: post.id,
-      },
-      data: {
-        status: "cancelled",
-        logs: {
-          create: {
-            tenantId: context.selectedTenant.id,
-            actorId: context.user.id,
-            oldStatus: post.status,
-            newStatus: "cancelled",
-            comment: "用户取消",
-          },
+    const updated = await prisma.$transaction(async (transaction) => {
+      const changed = await transaction.post.updateMany({
+        where: { id: post.id, tenantId: context.selectedTenant.id, authorId: context.user.id, status: "pending_approval" },
+        data: { status: "cancelled" },
+      });
+      if (changed.count === 0) return null;
+      await transaction.postLog.create({
+        data: {
+          tenantId: context.selectedTenant.id,
+          postId: post.id,
+          actorId: context.user.id,
+          oldStatus: post.status,
+          newStatus: "cancelled",
+          comment: "用户取消",
         },
-      },
+      });
+      await transaction.tenantPublishQuotaReservation.updateMany({
+        where: { tenantId: context.selectedTenant.id, postId: post.id, status: "reserved" },
+        data: { status: "released" },
+      });
+      return transaction.post.findUniqueOrThrow({ where: { id: post.id } });
     });
+    if (!updated) return reply.code(409).send({ message: "稿件状态已变化，取消未生效" });
     oneBot?.notifyPostCancelled(updated.id).catch((error) => {
       app.log.warn({ error, postId: updated.id }, "failed to notify post cancellation");
     });
 
     return {
-      post: toPostListItem(updated),
+      post: toPostListItem(updated, { keepDeletedComments: hasTenantRole(context.selectedMembership.role, "reviewer") }),
     };
   });
 
@@ -1797,7 +2139,7 @@ export function registerPostRoutes(
     }
     if (post.status === "pending_recall") {
       return {
-        post: toPostListItem(post),
+        post: toPostListItem(post, { keepDeletedComments: hasTenantRole(context.selectedMembership.role, "reviewer") }),
       };
     }
     if (post.status !== "published") {
@@ -1861,7 +2203,7 @@ export function registerPostRoutes(
     });
 
     return {
-      post: toPostListItem(updated),
+      post: toPostListItem(updated, { keepDeletedComments: hasTenantRole(context.selectedMembership.role, "reviewer") }),
     };
   });
 

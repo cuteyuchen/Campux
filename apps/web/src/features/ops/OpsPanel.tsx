@@ -10,6 +10,7 @@ import {
   ClockIcon,
   FilterIcon,
   Globe2Icon,
+  InboxIcon,
   LayoutDashboardIcon,
   PauseCircleIcon,
   PlayCircleIcon,
@@ -31,9 +32,11 @@ import {
   buildMembershipRoleChangeConfirmation,
 } from "./membership-removal-confirmation";
 import { buildOverviewTenantNavigation } from "./overview-tenant-navigation";
+import { PlatformOAuthPanel } from "./PlatformOAuthPanel";
+import type { OpsSection } from "./ops-section";
 import { createLatestRequestGate } from "./latest-request-gate";
 import { summarizeTenantRuntime } from "./tenant-runtime-summary";
-import type { AuditLogItem, Pagination, SystemQueueSnapshot, SystemRole, SystemTenant, SystemUser, TenantRole, TenantStatus } from "@/types/app";
+import type { AuditLogItem, Pagination, PlatformFeedbackItem, SystemQueueSnapshot, SystemRole, SystemTenant, SystemUser, TenantRole, TenantStatus } from "@/types/app";
 import { PaginationControls } from "@/components/app/utility";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -41,6 +44,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 
 const statusLabels: Record<TenantStatus, string> = {
   active: "运行中",
@@ -56,6 +60,7 @@ const statusDescriptions: Record<TenantStatus, string> = {
 
 const roleLabels: Record<TenantRole, string> = {
   submitter: "用户",
+  broadcaster: "广播员",
   reviewer: "审核员",
   admin: "管理员",
 };
@@ -66,7 +71,6 @@ const lifecycleActions: Array<{ status: TenantStatus; label: string; icon: typeo
   { status: "archived", label: "归档租户", icon: ArchiveIcon },
 ];
 
-type OpsSection = "overview" | "tenants" | "users" | "audit" | "platform";
 type OpsPanelMode = "system" | "operations";
 type SystemUserRoleFilter = TenantRole | SystemRole;
 type OpsUserListPreferences = {
@@ -79,6 +83,7 @@ const userRoleFilters: Array<{ value: SystemUserRoleFilter; label: string }> = [
   { value: "operations_admin", label: "运营管理员" },
   { value: "system_operator", label: "系统运维" },
   { value: "admin", label: "管理员" },
+  { value: "broadcaster", label: "广播员" },
   { value: "reviewer", label: "审核员" },
   { value: "submitter", label: "用户" },
 ];
@@ -98,6 +103,7 @@ function opsUserPreferencesKey(mode: OpsPanelMode) {
 
 function isSystemUserRoleFilter(value: unknown): value is SystemUserRoleFilter {
   return value === "submitter"
+    || value === "broadcaster"
     || value === "reviewer"
     || value === "admin"
     || value === "operations_admin"
@@ -162,17 +168,26 @@ function createTenantFormState(existingSlugs?: ReadonlySet<string>) {
 export function OpsPanel({
   currentUserId,
   mode = "system",
+  multiTenant = true,
+  canEditPlatformOAuth = false,
   onTenantCreated,
   onEnterTenant,
 }: {
   currentUserId: string;
   mode?: OpsPanelMode;
+  /** 多租户运营形态才有多墙能力（平台级 OAuth 等）；单墙部署下隐藏。 */
+  multiTenant?: boolean;
+  /** 平台级 OAuth 配置只允许系统运维改；运营管理员只能查看。 */
+  canEditPlatformOAuth?: boolean;
   onTenantCreated?: (() => Promise<void>) | undefined;
   onEnterTenant?: ((tenantId: string) => Promise<void>) | undefined;
 }) {
   const isSystemMode = mode === "system";
   const tenantRequestGate = useRef(createLatestRequestGate());
   const overviewRequestGate = useRef(createLatestRequestGate());
+  const platformFeedbackRequestGate = useRef(createLatestRequestGate());
+  const auditRequestGate = useRef(createLatestRequestGate());
+  const auditTenantFilterRef = useRef("");
   const [tenants, setTenants] = useState<SystemTenant[]>([]);
   const [selectedTenantId, setSelectedTenantId] = useState("");
   const [users, setUsers] = useState<SystemUser[]>([]);
@@ -189,12 +204,19 @@ export function OpsPanel({
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [auditPagination, setAuditPagination] = useState<Pagination>(() => defaultPagination());
   const [auditPage, setAuditPage] = useState(1);
+  const [auditTenantFilterId, setAuditTenantFilterId] = useState("");
+  const [auditFilterOpen, setAuditFilterOpen] = useState(false);
+  const [platformFeedbackItems, setPlatformFeedbackItems] = useState<PlatformFeedbackItem[]>([]);
+  const [platformFeedbackPagination, setPlatformFeedbackPagination] = useState<Pagination>(() => defaultPagination());
+  const [platformFeedbackPage, setPlatformFeedbackPage] = useState(1);
+  const [platformFeedbackEmailConfigured, setPlatformFeedbackEmailConfigured] = useState(true);
   const [activeSection, setActiveSection] = useState<OpsSection>("overview");
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [loadingOperationsAdmins, setLoadingOperationsAdmins] = useState(false);
   const [loadingAudit, setLoadingAudit] = useState(false);
+  const [loadingPlatformFeedback, setLoadingPlatformFeedback] = useState(false);
   const [assigningMembership, setAssigningMembership] = useState(false);
   const [accessBusyKey, setAccessBusyKey] = useState("");
   const [grantTenantByUserId, setGrantTenantByUserId] = useState<Record<string, string>>({});
@@ -207,6 +229,8 @@ export function OpsPanel({
   const [savingManagementHost, setSavingManagementHost] = useState(false);
   const [hostDraft, setHostDraft] = useState("");
   const [managementHostDraft, setManagementHostDraft] = useState("");
+  const [aiModerationKillSwitch, setAiModerationKillSwitch] = useState(false);
+  const [savingKillSwitch, setSavingKillSwitch] = useState(false);
   const [tenantDomainSuffix, setTenantDomainSuffix] = useState<string | null>(null);
   const [showArchivedTenants, setShowArchivedTenants] = useState(false);
   const [tenantKeyword, setTenantKeyword] = useState("");
@@ -341,8 +365,9 @@ export function OpsPanel({
 
     setLoadingSettings(true);
     try {
-      const data = await api<{ managementHost: string | null }>("/api/system/settings");
+      const data = await api<{ managementHost: string | null; aiModerationKillSwitch: boolean }>("/api/system/settings");
       setManagementHostDraft(data.managementHost ?? "");
+      setAiModerationKillSwitch(data.aiModerationKillSwitch);
     } finally {
       setLoadingSettings(false);
     }
@@ -388,20 +413,72 @@ export function OpsPanel({
     }
   }
 
-  async function refreshAudit(page = auditPage) {
+  async function refreshAudit(page = auditPage, tenantId = auditTenantFilterRef.current) {
+    const generation = auditRequestGate.current.begin();
     setLoadingAudit(true);
     try {
-      const data = await api<{ logs: AuditLogItem[]; pagination: Pagination }>(`/api/system/audit-logs?page=${page}&limit=${auditPagination.limit}`);
+      const params = new URLSearchParams({ page: String(page), limit: String(auditPagination.limit) });
+      if (tenantId) {
+        params.set("tenantId", tenantId);
+      }
+      const data = await api<{ logs: AuditLogItem[]; pagination: Pagination }>(`/api/system/audit-logs?${params.toString()}`);
+      // 切换筛选/翻页时旧请求可能后返回：只接受最后一次请求的结果。
+      if (!auditRequestGate.current.isCurrent(generation)) {
+        return;
+      }
       setAuditLogs(data.logs);
       setAuditPagination(data.pagination);
       setAuditPage(data.pagination.page);
+    } catch (caught) {
+      // 请求失败时清空列表，避免继续显示与当前筛选条件不符的旧记录。
+      if (auditRequestGate.current.isCurrent(generation)) {
+        setAuditLogs([]);
+      }
+      throw caught;
     } finally {
-      setLoadingAudit(false);
+      if (auditRequestGate.current.isCurrent(generation)) {
+        setLoadingAudit(false);
+      }
+    }
+  }
+
+  async function refreshPlatformFeedback(page = platformFeedbackPage) {
+    if (!isSystemMode) return;
+    const generation = platformFeedbackRequestGate.current.begin();
+    setLoadingPlatformFeedback(true);
+    try {
+      const data = await api<{ items: PlatformFeedbackItem[]; pagination: Pagination; emailConfigured: boolean }>(
+        `/api/system/platform-feedback?page=${page}&limit=${platformFeedbackPagination.limit}`,
+      );
+      // refreshAll 的 page 1 请求可能晚于分页请求返回，旧响应不能覆盖新页面。
+      if (!platformFeedbackRequestGate.current.isCurrent(generation)) return;
+      setPlatformFeedbackItems(data.items);
+      setPlatformFeedbackPagination(data.pagination);
+      setPlatformFeedbackPage(data.pagination.page);
+      setPlatformFeedbackEmailConfigured(data.emailConfigured);
+    } catch (error) {
+      // 失败时回到上一次成功的页码，否则「下一页」停在同一个失败页，点了也不会重发请求。
+      if (platformFeedbackRequestGate.current.isCurrent(generation) && page !== platformFeedbackPagination.page) {
+        setPlatformFeedbackPage(platformFeedbackPagination.page);
+      }
+      throw error;
+    } finally {
+      if (platformFeedbackRequestGate.current.isCurrent(generation)) {
+        setLoadingPlatformFeedback(false);
+      }
     }
   }
 
   async function refreshAll() {
-    await Promise.all([refreshOverview(), refreshSettings(), refreshUsers(userPage), refreshOperationsAdmins(), refreshAudit(auditPage)]);
+    await Promise.all([
+      refreshOverview(),
+      refreshSettings(),
+      refreshUsers(userPage),
+      refreshOperationsAdmins(),
+      refreshAudit(auditPage),
+      // 开发意见只有系统运维能读，运营面板不要触发 403。
+      isSystemMode ? refreshPlatformFeedback(1).catch(() => undefined) : Promise.resolve(),
+    ]);
   }
 
   async function refreshCurrentSection() {
@@ -419,6 +496,10 @@ export function OpsPanel({
     }
     if (activeSection === "audit") {
       await refreshAudit(auditPage);
+      return;
+    }
+    if (activeSection === "feedback") {
+      await refreshPlatformFeedback(platformFeedbackPage);
       return;
     }
     await Promise.all([refreshSettings(), refreshOperationsAdmins()]);
@@ -443,7 +524,17 @@ export function OpsPanel({
     if (!isSystemMode && activeSection === "platform") {
       setActiveSection("overview");
     }
-  }, [activeSection, isSystemMode]);
+    if (!isSystemMode && activeSection === "feedback") {
+      setActiveSection("overview");
+    }
+  }, [activeSection, isSystemMode, multiTenant]);
+
+  useEffect(() => {
+    if (activeSection !== "feedback" || !isSystemMode) return;
+    void refreshPlatformFeedback(platformFeedbackPage).catch((caught) => {
+      toast.error(caught instanceof Error ? caught.message : "无法读取开发意见");
+    });
+  }, [activeSection, isSystemMode, platformFeedbackPage]);
 
   useEffect(() => {
     const preferences = readOpsUserListPreferences(mode);
@@ -474,7 +565,34 @@ export function OpsPanel({
     void refreshAudit(auditPage).catch((caught) => {
       toast.error(caught instanceof Error ? caught.message : "无法读取审计日志");
     });
-  }, [auditPage]);
+  }, [auditPage, auditTenantFilterId]);
+
+  useEffect(() => {
+    if (!auditTenantFilterId || visibleTenants.some((tenant) => tenant.id === auditTenantFilterId)) {
+      return;
+    }
+    auditTenantFilterRef.current = "";
+    setAuditTenantFilterId("");
+    setAuditPage(1);
+  }, [auditTenantFilterId, visibleTenants]);
+
+  // QQ/微信等 WebView 不一定支持 overscroll-behavior：下拉打开时锁住外层滚动容器，
+  // 让列表内的滑动只滚动列表本身，不会把整页带着一起动。
+  useEffect(() => {
+    if (!auditFilterOpen) {
+      return;
+    }
+    const trigger = document.querySelector<HTMLElement>('[data-slot="select-trigger"][data-state="open"]');
+    const scroller = trigger ? findScrollContainer(trigger) : null;
+    if (!scroller) {
+      return;
+    }
+    const previousOverflow = scroller.style.overflow;
+    scroller.style.overflow = "hidden";
+    return () => {
+      scroller.style.overflow = previousOverflow;
+    };
+  }, [auditFilterOpen]);
 
   useEffect(() => {
     setHostDraft(selectedTenant?.host ?? "");
@@ -674,6 +792,23 @@ ${impact}`)) {
     }
   }
 
+  async function saveAiModerationKillSwitch(enabled: boolean) {
+    setSavingKillSwitch(true);
+    try {
+      const data = await api<{ managementHost: string | null; aiModerationKillSwitch: boolean }>("/api/system/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ aiModerationKillSwitch: enabled }),
+      });
+      setAiModerationKillSwitch(data.aiModerationKillSwitch);
+      toast.success(enabled ? "全局 AI 自动审核已暂停。" : "全局 AI 自动审核已恢复。");
+      await refreshAudit(1);
+    } catch (caught) {
+      toast.error(caught instanceof Error ? caught.message : "全局紧急开关更新失败");
+    } finally {
+      setSavingKillSwitch(false);
+    }
+  }
+
   async function enterTenantAsAdmin(tenant: SystemTenant) {
     if (!onEnterTenant) {
       return;
@@ -705,6 +840,17 @@ ${impact}`)) {
     setSelectedUserRoleFilters([]);
     writeOpsUserListPreferences(mode, { keyword: userKeyword, tenantFilterId: nextTenantId, roleFilters: [] });
     setUserPage(1);
+  }
+
+  function changeAuditTenantFilter(tenantId: string) {
+    const nextTenantId = tenantId === "all" ? "" : tenantId;
+    if (nextTenantId === auditTenantFilterId) {
+      return;
+    }
+    // 立即同步 ref：之后延迟触发的 refreshAudit 必须按最新的筛选条件查询。
+    auditTenantFilterRef.current = nextTenantId;
+    setAuditTenantFilterId(nextTenantId);
+    setAuditPage(1);
   }
 
   function openMembershipDialog(user: SystemUser) {
@@ -858,6 +1004,7 @@ ${impact}`)) {
     { value: "audit", label: "审计日志", description: "平台操作记录", icon: ClipboardListIcon },
   ];
   if (isSystemMode) {
+    navigationItems.push({ value: "feedback", label: "开发意见", description: "租户管理员提交的意见", icon: InboxIcon });
     navigationItems.push({ value: "platform", label: "平台设置", description: "域名与运营资源", icon: Settings2Icon });
   }
   const activeNavigationItem = navigationItems.find((item) => item.value === activeSection) ?? navigationItems[0]!;
@@ -867,7 +1014,9 @@ ${impact}`)) {
       ? loadingUsers
       : activeSection === "audit"
         ? loadingAudit
-        : loadingSettings || loadingOperationsAdmins;
+        : activeSection === "feedback"
+          ? loadingPlatformFeedback
+          : loadingSettings || loadingOperationsAdmins;
 
   return (
     <div className="pb-8">
@@ -1212,13 +1361,52 @@ ${impact}`)) {
           {activeSection === "audit" ? (
             <Card className="rounded-lg">
               <CardContent className="p-4">
+                <div className="mb-3 flex flex-col gap-2 rounded-md border border-slate-200 bg-slate-50 p-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-center gap-2 text-sm font-bold text-slate-800">
+                    <FilterIcon className="size-4" />
+                    按校园墙筛选
+                  </div>
+                  <Select value={auditTenantFilterId || "all"} onValueChange={changeAuditTenantFilter} onOpenChange={setAuditFilterOpen}>
+                    <SelectTrigger className="w-full bg-white sm:w-72">
+                      <SelectValue placeholder="全部校园墙" />
+                    </SelectTrigger>
+                    <SelectContent
+                      position="popper"
+                      align="start"
+                      sideOffset={4}
+                      className="max-h-[min(16rem,var(--radix-select-content-available-height))] w-[var(--radix-select-trigger-width)] overscroll-contain touch-pan-y"
+                    >
+                      <SelectItem value="all">{isSystemMode ? "全部校园墙（含平台操作）" : "全部可管理校园墙"}</SelectItem>
+                      {visibleTenants.map((tenant) => (
+                        <SelectItem key={tenant.id} value={tenant.id}>
+                          {tenant.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
                 <AuditLogTable logs={auditLogs} loading={loadingAudit} pagination={auditPagination} onPageChange={setAuditPage} />
               </CardContent>
             </Card>
           ) : null}
 
+          {activeSection === "feedback" && isSystemMode ? (
+            <Card className="rounded-lg">
+              <CardContent className="p-4">
+                <PlatformFeedbackList
+                  items={platformFeedbackItems}
+                  loading={loadingPlatformFeedback}
+                  pagination={platformFeedbackPagination}
+                  emailConfigured={platformFeedbackEmailConfigured}
+                  onPageChange={setPlatformFeedbackPage}
+                />
+              </CardContent>
+            </Card>
+          ) : null}
+
           {activeSection === "platform" && isSystemMode ? (
-            <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(300px,0.65fr)_minmax(0,1.35fr)]">
+            <div className="grid min-w-0 gap-4">
+              <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(300px,0.65fr)_minmax(0,1.35fr)]">
               <Card className="h-fit rounded-lg">
                 <CardContent className="p-4">
                   <div className="flex items-center gap-2 font-bold text-slate-950">
@@ -1230,6 +1418,13 @@ ${impact}`)) {
                   <div className="mt-4 grid gap-2">
                     <Input placeholder="app.campux.top 或 localhost:5180" value={managementHostDraft} onChange={(event) => setManagementHostDraft(event.target.value)} />
                     <Button className="font-medium" disabled={savingManagementHost} onClick={() => void saveManagementHost()}>保存管理端 host</Button>
+                  </div>
+                  <div className="mt-5 border-t pt-4">
+                    <label className="flex items-center justify-between gap-3 text-sm font-semibold">
+                      全局 AI 自动审核紧急停止
+                      <Switch checked={aiModerationKillSwitch} disabled={savingKillSwitch || loadingSettings} onCheckedChange={(checked) => void saveAiModerationKillSwitch(checked)} />
+                    </label>
+                    <p className="mt-2 text-xs text-amber-700">仅停止自动通过/拒绝，不关闭审核员人工审核；该开关作用于所有校园墙。</p>
                   </div>
                 </CardContent>
               </Card>
@@ -1243,6 +1438,8 @@ ${impact}`)) {
                 onGrant={grantOperationsAdminTenant}
                 onRevoke={revokeOperationsAdminTenant}
               />
+              </div>
+              {multiTenant ? <PlatformOAuthPanel canEdit={canEditPlatformOAuth} /> : null}
             </div>
           ) : null}
         </section>
@@ -1337,6 +1534,7 @@ ${impact}`)) {
                     </>
                   ) : null}
                   <SelectItem value="submitter">用户</SelectItem>
+                  <SelectItem value="broadcaster">广播员</SelectItem>
                   <SelectItem value="reviewer">审核员</SelectItem>
                   <SelectItem value="admin">管理员</SelectItem>
                 </SelectContent>
@@ -1799,6 +1997,19 @@ function GlobalUsersTable({
   );
 }
 
+function findScrollContainer(start: HTMLElement): HTMLElement | null {
+  let node: HTMLElement | null = start.parentElement;
+  while (node && node !== document.body) {
+    const overflowY = getComputedStyle(node).overflowY;
+    // 只按 overflow 判定，不看当前是否溢出：内容还在加载时高度可能不足，之后变高也不会重新触发。
+    if (overflowY === "auto" || overflowY === "scroll") {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
 function AuditLogTable({
   logs,
   loading,
@@ -1843,6 +2054,71 @@ function AuditLogTable({
         ))}
       </div>
       {logs.length === 0 ? <p className="px-3 py-8 text-center text-sm font-bold text-slate-500">没有审计日志。</p> : null}
+      <PaginationControls pagination={pagination} busy={loading} onPageChange={onPageChange} />
+    </div>
+  );
+}
+
+function PlatformFeedbackList({
+  items,
+  loading,
+  pagination,
+  emailConfigured,
+  onPageChange,
+}: {
+  items: PlatformFeedbackItem[];
+  loading: boolean;
+  pagination: Pagination;
+  emailConfigured: boolean;
+  onPageChange: (page: number) => void;
+}) {
+  if (loading && items.length === 0) {
+    return <InlineLoading title="正在加载开发意见..." />;
+  }
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm font-semibold text-slate-700">
+          共 {pagination.total} 条 · 由租户管理员在管理页提交，仅系统运维可见
+        </p>
+        <span className={`text-xs font-bold ${emailConfigured ? "text-green-700" : "text-amber-700"}`}>
+          {emailConfigured ? "提交时会邮件通知运维管理员" : "未配置邮件服务（RESEND_API_KEY），提交时不会发信"}
+        </span>
+      </div>
+      <div className="mt-3 overflow-hidden rounded-md border border-slate-200">
+        {items.map((item) => (
+          <div
+            key={item.id}
+            className="grid gap-3 border-b border-slate-100 bg-white p-3 last:border-b-0 md:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]"
+          >
+            <div className="min-w-0">
+              <p className="whitespace-pre-wrap break-words text-sm leading-6 text-slate-900">{item.content}</p>
+              <p className="mt-2 text-xs font-bold text-slate-500">
+                {item.tenant.name} · {item.author.displayName ?? "未设置昵称"}（QQ {item.author.qqUin}
+                {item.author.email ? ` · ${item.author.email}` : ""}）
+              </p>
+            </div>
+            <div className="flex flex-col gap-1 text-xs text-slate-500 md:items-end md:text-right">
+              <span className="inline-flex items-center gap-1">
+                <ClockIcon className="size-4" />
+                {formatDateTime(item.createdAt)}
+              </span>
+              <span
+                className={item.notifyError ? "text-amber-700" : ""}
+                title={item.notifyError ?? undefined}
+              >
+                {item.notifiedAt
+                  ? item.notifyError
+                    ? `部分未送达 · ${formatDateTime(item.notifiedAt)}`
+                    : `已邮件通知 · ${formatDateTime(item.notifiedAt)}`
+                  : "邮件未发出"}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
+      {items.length === 0 ? <p className="px-3 py-8 text-center text-sm font-bold text-slate-500">还没有租户管理员提交意见。</p> : null}
       <PaginationControls pagination={pagination} busy={loading} onPageChange={onPageChange} />
     </div>
   );

@@ -13,6 +13,7 @@ type PluginInfo = {
   hasInit: boolean;
   hasReady: boolean;
   hasClose: boolean;
+  scope: "global" | "tenant";
   status: "enabled" | "disabled";
 };
 
@@ -77,7 +78,7 @@ export function PluginsPanel({ canToggleGlobalStatus }: { canToggleGlobalStatus?
       try {
         const data = await api<PluginsResponse>("/api/admin/plugins");
         if (!cancelled) {
-          setPlugins(data.plugins);
+          setPlugins(data.plugins.filter((plugin) => plugin.scope === "global"));
         }
       } catch (caught) {
         if (!cancelled) {

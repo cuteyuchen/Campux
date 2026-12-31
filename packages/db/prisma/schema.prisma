@@ -16,6 +16,7 @@ enum TenantStatus {
 
 enum TenantRole {
   submitter
+  broadcaster
   reviewer
   admin
 }
@@ -55,6 +56,22 @@ enum PublishBatchStatus {
   failed
 }
 
+// 竞选状态机与稿件完全分离：待审核通过后才开始计时，进行中到点自动转结束。
+enum CampaignStatus {
+  pending_approval
+  rejected
+  running
+  ended
+  taken_down
+}
+
+// 毕业去向状态：用户提交后待审核，通过则永久记录，驳回则不可见。
+enum UserGraduationStatus {
+  pending_approval
+  approved
+  rejected
+}
+
 model Tenant {
   id             String             @id @default(uuid())
   slug           String             @unique
@@ -63,6 +80,9 @@ model Tenant {
   status         TenantStatus       @default(active)
   themeColor     String             @default("#e0574f")
   nextPostDisplayId Int                @default(1)
+  nextCampaignDisplayId Int            @default(1)
+  nextBroadcastDisplayId Int            @default(1)
+  nextGraduationDisplayId Int           @default(1)
   readyAt        DateTime?
   archiveWarningAt DateTime?
   createdAt      DateTime           @default(now())
@@ -74,16 +94,30 @@ model Tenant {
   oauthAuthorizationCodes OAuthAuthorizationCode[]
   oauthAccessTokens OAuthAccessToken[]
   posts          Post[]
+  campaigns      Campaign[]
+  broadcasts     TenantBroadcast[]
+  graduations    UserGraduation[]
   postTags       PostTag[]
   botAccounts    BotAccount[]
   publishTargets PublishTarget[]
   auditLogs      AuditLog[]
   aiSettings     TenantAiSettings?
+  schoolEntities   SchoolEntity[]
+  schoolRelations  SchoolRelation[]
+  relationExtractions SchoolRelationExtraction[]
+  extractionCursor SchoolRelationExtractionCursor?
+  schoolSnapshots  SchoolModelSnapshot[]
+  postAiAnalyses   PostAiAnalysis[]
+  aiFeedback       AiFeedback[]
+
   qzoneVisitorSnapshots QZoneVisitorSnapshot[]
   botFriendSnapshots BotFriendSnapshot[]
   publishBatches PublishBatch[]
   botHealthIncidents BotHealthIncident[]
   botMessageInboxes BotMessageInbox[]
+  feedbacks      TenantFeedback[]
+  platformFeedbacks PlatformFeedback[]
+  quotaReservations TenantPublishQuotaReservation[]
 }
 
 model User {
@@ -95,15 +129,92 @@ model User {
   passwordChangeRequired Boolean @default(false)
   autoFollowOwnPosts Boolean       @default(true)
   isTestAccount Boolean           @default(false)
+  // 账号合并留痕：旧账号被并入另一个账号后停用（mergedAt 非空），
+  // mergedIntoUserId 指向合并后的主账号。旧号数据保留，便于审计与反查。
+  mergedAt    DateTime?
+  mergedIntoUserId String?
+  // 「绑定之前的账号」引导：用户点过「以后再说」后记录时间，之后登录不再弹窗。
+  // 入口仍保留在「服务 · 账户设置 · 绑定之前的账号」，不阻断自助合并。
+  accountMergePromptDismissedAt DateTime?
   systemRole  SystemRole?
   createdAt   DateTime           @default(now())
   memberships TenantMembership[]
   posts       Post[]
+  campaigns   Campaign[]
+  broadcasts  TenantBroadcast[]
+  broadcastVersionChanges TenantBroadcastVersion[]
+  graduations UserGraduation[]
   sessions    AccountSession[]
+  campaignVotes CampaignVote[]
   oauthAuthorizationCodes OAuthAuthorizationCode[]
   oauthAccessTokens OAuthAccessToken[]
   auditLogs   AuditLog[]
+  aiFeedback  AiFeedback[]
   postFollows PostFollow[]
+  oauthIdentities OAuthIdentity[]
+  feedbacks   TenantFeedback[]
+  platformFeedbacks PlatformFeedback[]
+  postComments PostComment[]
+}
+
+// 广播通知：投稿页发起，有明确时效结束时间（最长 7 天）。
+// broadcastCount 由广播员（或审核员/管理员）点击「已广播」记账，每点一次 +1；
+// 被修改后内容变更，历史版本连同当时的广播次数落到 TenantBroadcastVersion。
+model TenantBroadcast {
+  id           String   @id @default(uuid())
+  tenantId     String
+  displayId    Int
+  authorId     String
+  content      String
+  endsAt       DateTime
+  broadcastCount Int    @default(0)
+  // 发出后作者改过内容即置为 modified：卡片显示橙色、排在未广播之后已广播之前。
+  modified     Boolean  @default(false)
+  removedAt    DateTime?
+  removedById  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  author       User     @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  versions     TenantBroadcastVersion[]
+
+  @@unique([tenantId, displayId])
+  @@index([tenantId, endsAt])
+  @@index([tenantId, authorId])
+}
+
+// 广播通知历史版本：每次「发布」或「修改」追加一条快照。
+model TenantBroadcastVersion {
+  id             String          @id @default(uuid())
+  broadcastId    String
+  version        Int
+  content        String
+  // 本次发出或修改的时间（首发等于广播的 createdAt）。
+  changedAt      DateTime        @default(now())
+  endsAt         DateTime
+  broadcastCount Int             @default(0)
+  changedById    String
+  broadcast      TenantBroadcast @relation(fields: [broadcastId], references: [id], onDelete: Cascade)
+  changedBy      User            @relation(fields: [changedById], references: [id])
+
+  @@unique([broadcastId, version])
+  @@index([broadcastId])
+}
+
+// 第三方聚合登录绑定：把第三方平台的社交 UID 关联到本地账号。
+// provider 形如 "aggregate:qq"、"aggregate:wx" 等（第三方聚合登录的某种登录方式）。
+model OAuthIdentity {
+  id             String   @id @default(uuid())
+  userId         String
+  provider       String   // 形如 aggregate:qq / aggregate:wx
+  providerUserId String   // 第三方 social_uid
+  name           String?  // 第三方昵称快照
+  avatar         String?  // 第三方头像快照
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerUserId])
+  @@index([userId])
 }
 
 model EmailVerificationCode {
@@ -118,6 +229,25 @@ model EmailVerificationCode {
 
   @@index([email, purpose, createdAt])
   @@index([expiresAt])
+}
+
+/// 账号合并留痕（靠私聊 Bot 建的号并入网页注册账号后停用）。
+/// 旧号保留但不参与登录；mergedIntoUserId 指向合并后的主账号。
+model UserMerge {
+  id             String   @id @default(uuid())
+  tenantId       String
+  oldUserId      String
+  newUserId      String
+  oldQqUin       BigInt
+  newQqUin       BigInt
+  oldEmail       String?
+  migratedPosts  Int      @default(0)
+  migratedMemberships Int @default(0)
+  createdAt      DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([oldUserId])
+  @@index([newUserId])
 }
 
 model SystemSetting {
@@ -155,6 +285,36 @@ model TenantMembership {
   @@index([userId])
 }
 
+// 毕业去向：投稿页填写入学年份（级）或毕业年份（届）之一（另一项由前端自动推算），
+// 加上毕业时学历（初中/高中/本科等）与毕业去向（学校全称或单位名称）。
+// 提交后进入审核队列，审核群与网页端均可「通过 / 驳回」；
+// 通过后计入服务页的毕业生去向统计视图（用户/学校/时间/搜索）。
+model UserGraduation {
+  id            String                @id @default(uuid())
+  tenantId      String
+  displayId     Int
+  authorId      String
+  graduationYear Int                  // 届（毕业年份）
+  classYear     Int                   // 级（入学年份）
+  education     String                // 初中 / 高中 / 本科 / 硕士 / 博士 / 其他…
+  destination   String                // 毕业去向（学校/单位全称，用户自填）
+  status        UserGraduationStatus  @default(pending_approval)
+  rejectReason  String?
+  reviewedById  String?
+  reviewedAt    DateTime?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  tenant        Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  author        User                  @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, displayId])
+  @@index([tenantId, status])
+  @@index([tenantId, graduationYear])
+  @@index([tenantId, classYear])
+  @@index([tenantId, destination])
+  @@index([tenantId, authorId])
+}
+
 model TenantMetadata {
   id        String   @id @default(uuid())
   tenantId  String
@@ -166,9 +326,13 @@ model TenantMetadata {
   @@unique([tenantId, key])
 }
 
+// OAuth 客户端分两个层级：
+//   - tenantId 非空：租户级，只能在该校园墙授权登录（原有行为）。
+//   - tenantId 为空：平台级，任何校园墙内都能发起授权，userinfo 可返回该用户
+//     加入的全部校园墙及各自角色，以及本次从哪个校园墙授权。
 model OAuthClient {
   id                  String                    @id @default(uuid())
-  tenantId            String
+  tenantId            String?
   clientId            String                    @unique
   clientSecretHash    String?
   name                String
@@ -179,7 +343,7 @@ model OAuthClient {
   scopes              Json                      @default("[]")
   createdAt           DateTime                  @default(now())
   updatedAt           DateTime                  @updatedAt
-  tenant              Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant              Tenant?                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   authorizationCodes  OAuthAuthorizationCode[]
   accessTokens        OAuthAccessToken[]
 
@@ -249,9 +413,18 @@ model Post {
   publishImmediately   Boolean          @default(false)
   status               PostStatus       @default(pending_approval)
   publishSummary  String?
+  // 无 Bot 模式（operate_mode=manual）下由管理员手动发布到 QQ 空间后记录：
+  // 确认时间与管理员填写的说说链接，便于事后追溯「到底发到哪条说说」。
+  // 自动发布模式下这两个字段保持为空。
+  manualPublishedAt DateTime?
+  manualPublishUrl  String?
+  pendingTags     String?
   recallIgnored   Boolean          @default(false)
   recallIgnoredAt DateTime?
   reviewQueueReminderSentAt DateTime?
+  // 发送前原子认领的时间戳：与「成功发送时间」分开存，进程中断/发送失败时不会把未发出的提醒误当成已提醒。
+  reviewQueueReminderClaimedAt DateTime?
+  reviewQueueReminderClaimToken String?
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
   tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -261,12 +434,67 @@ model Post {
   qzonePostMetrics QZonePostMetric[]
   follows         PostFollow[]
   tagAssignments  PostTagAssignment[]
+  aiAnalyses      PostAiAnalysis[]
+  aiFeedback      AiFeedback[]
   batchItem       PublishBatchItem?
+  schoolRelations SchoolRelation[]
+  relationExtractions SchoolRelationExtraction[]
+  comments        PostComment[]
 
   @@unique([tenantId, displayId])
+  @@unique([tenantId, id])
   @@unique([tenantId, legacyDisplayId])
   @@index([tenantId, status, createdAt])
+  quotaReservations TenantPublishQuotaReservation[]
   @@index([tenantId, status, reviewQueueReminderSentAt])
+}
+
+model PostComment {
+  id                    String    @id @default(uuid())
+  tenantId              String
+  /// 评论归属稿件：attempt 线程统一存 attempt.postId（anchor）；纯站内线程存稿件自身 id
+  postId                String
+  /// 评论线程；null = 纯站内（仅无成功 QZone 发布记录的稿件允许）
+  attemptId             String?
+  authorUserId          String
+  content               String
+  /// 回复同线程原生评论
+  replyToId             String?
+  /// 回复该线程内 QZone 原生评论（同步时作为该空间评论的楼中楼）
+  replyToQzoneCommentId String?
+  status                String    @default("visible")
+  deletedAt             DateTime?
+  deletedById           String?
+  /// none | pending | synced | failed | unsupported | delete_pending | delete_failed | deleted
+  qzoneSyncState        String    @default("none")
+  qzoneSyncError        String?
+  /// 发布对账阶段：reconciling 表示已成功 POST 到 QZone，重试只解析/确认评论 id，不得再次 POST
+  qzoneSyncPhase        String?
+  /// 已成功提交给 QZone 的实际评论文案（对账阶段用于快照匹配）
+  qzoneSyncSubmittedContent String?
+  /// 发布前快照中已存在的同文案评论 id 列表（JSON 字符串数组），避免把旧评论误认成新评论
+  qzoneSyncExcludedIds  Json?
+  /// 对账阶段已从快照确认的 QZone 评论 id，重试时直接完成收尾
+  qzoneSyncResolvedId   String?
+  /// QZone 侧评论/楼中楼 tid（必须与 msgdetail 快照同一 id 空间）
+  qzoneCommentId        String?
+  /// 本次同步真实 @ 是否生效（false = 回退为 {作者}({QQ号}) 署名）
+  syncedViaAt           Boolean?
+  syncAttempts          Int       @default(0)
+  /// 已私聊通知过的空间回复 id 列表（JSON 字符串数组），重启不丢、避免回复删除后计数错位
+  notifiedReplyIds      Json?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  post    Post         @relation(fields: [postId], references: [id], onDelete: Cascade)
+  author  User         @relation(fields: [authorUserId], references: [id])
+  replyTo PostComment? @relation("PostCommentReply", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies PostComment[] @relation("PostCommentReply")
+
+  @@index([tenantId, attemptId, createdAt])
+  @@index([postId, attemptId, createdAt])
+  @@index([attemptId, qzoneCommentId])
+  @@index([qzoneSyncState])
 }
 
 model PostTag {
@@ -339,11 +567,17 @@ model BotAccount {
   tenantId       String
   platform       String          @default("onebot")
   qqUin          BigInt
+
+  // QQ 官方机器人（official_qq），与个人授权的频道账号分开存储。
   officialAppId  String?
   officialAppSecret Json?
+  // QQ 频道机器人（personal_qq）个人授权 token，加密 JSON 存储（形如 { token: "bot:..." }）。
+  personalQqToken Json?
   displayName    String
   enabled        Boolean         @default(true)
   reviewGroupId  String?
+  // 用户私聊消息的转发目标群。留空 = 不转发；新建墙号时默认填入审核群号，管理员可改为其他群。
+  privateForwardGroupId String?
   reviewNotificationEnabled Boolean @default(false)
   reviewQueueAutoReminderEnabled Boolean @default(false)
   reviewQueueReminderThresholdHours Int @default(6)
@@ -495,6 +729,22 @@ model PublishTarget {
   @@index([tenantId, enabled])
 }
 
+model TenantPublishQuotaReservation {
+  id         String   @id @default(uuid())
+  tenantId   String
+  postId     String
+  periodType String
+  periodStart DateTime
+  status     String   @default("reserved")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  post       Post     @relation(fields: [tenantId, postId], references: [tenantId, id], onDelete: Cascade)
+
+  @@unique([tenantId, postId, periodType, periodStart])
+  @@index([tenantId, periodType, periodStart, status])
+}
+
 model PublishAttempt {
   id              String               @id @default(uuid())
   tenantId        String
@@ -609,6 +859,69 @@ model AuditLog {
   @@index([action, createdAt])
 }
 
+// 投票竞选：独立于 Post 的租户级活动，编号（displayId）与稿件完全分开。
+model Campaign {
+  id                    String           @id @default(uuid())
+  tenantId              String
+  displayId             Int
+  authorId              String
+  title                 String
+  coverAttachment       Json?
+  anonymous             Boolean          @default(false)
+  votesPerPerson        Int              @default(1)
+  allowStackOnOption    Boolean          @default(false)
+  showVoterDetails      Boolean          @default(true)
+  durationHours         Int
+  status                CampaignStatus   @default(pending_approval)
+  adminOnly             Boolean          @default(false)
+  rejectReason          String?
+  startsAt              DateTime?
+  endsAt                DateTime?
+  takenDownAt           DateTime?
+  takenDownById         String?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+  tenant                Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  author                User             @relation(fields: [authorId], references: [id])
+  options               CampaignOption[]
+  votes                 CampaignVote[]
+
+  @@unique([tenantId, displayId])
+  @@index([tenantId, status, endsAt])
+  @@index([tenantId, authorId, status])
+}
+
+model CampaignOption {
+  id                String     @id @default(uuid())
+  campaignId        String?
+  sortOrder         Int        @default(0)
+  label             String
+  imageAttachment   Json?
+  voteTotal         Int        @default(0)
+  createdAt         DateTime   @default(now())
+  campaign          Campaign?  @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  votes             CampaignVote[]
+
+  @@unique([campaignId, sortOrder])
+  @@index([campaignId])
+}
+
+model CampaignVote {
+  id          String   @id @default(uuid())
+  campaignId  String
+  optionId    String
+  voterId     String
+  count       Int
+  createdAt   DateTime @default(now())
+  campaign    Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  option      CampaignOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  voter       User?    @relation(fields: [voterId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, voterId, optionId])
+  @@index([campaignId, voterId])
+  @@index([optionId])
+}
+
 model TenantAiSettings {
   id                         String   @id @default(uuid())
   tenantId                   String   @unique
@@ -624,4 +937,212 @@ model TenantAiSettings {
   createdAt                  DateTime @default(now())
   updatedAt                  DateTime @updatedAt
   tenant                     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+}
+
+// AI 审核副驾驶按租户隔离存储：分析永不改变稿件状态。
+model SchoolEntity {
+  id          String   @id @default(uuid())
+  tenantId    String
+  type        String
+  name        String
+  aliases     Json     @default("[]")
+  confidence  Float    @default(1)
+  sensitivity String   @default("normal")
+  source      String   @default("admin")
+  evidence    Json     @default("[]")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, type, name])
+  @@unique([tenantId, id])
+  @@index([tenantId, type, sensitivity])
+  normalizedAliases SchoolEntityAlias[]
+}
+
+model SchoolEntityAlias {
+  id         String @id @default(uuid())
+  tenantId   String
+  entityId   String
+  value      String
+  normalized String
+  entity     SchoolEntity @relation(fields: [tenantId, entityId], references: [tenantId, id], onDelete: Cascade)
+
+  @@unique([tenantId, entityId, normalized])
+  @@index([tenantId, normalized])
+}
+
+model SchoolRelation {
+  id           String   @id @default(uuid())
+  tenantId     String
+  subject      String
+  predicate    String
+  object       String
+  evidence     String
+  sourcePostId String
+  approved     Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sourcePost   Post     @relation(fields: [sourcePostId, tenantId], references: [id, tenantId], onDelete: Cascade)
+
+  @@unique([tenantId, subject, predicate, object, sourcePostId])
+  @@index([tenantId, approved, createdAt])
+  @@index([tenantId, sourcePostId])
+}
+
+model SchoolRelationExtractionCursor {
+  tenantId  String   @id
+  postId    String?
+  updatedAt DateTime @updatedAt
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+}
+
+model SchoolRelationExtraction {
+  id          String   @id @default(uuid())
+  tenantId    String
+  postId      String
+  contentHash String
+  status      String
+  attempts    Int      @default(0)
+  attemptedAt DateTime @default(now())
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  post        Post     @relation(fields: [postId, tenantId], references: [id, tenantId], onDelete: Cascade)
+
+  @@unique([tenantId, postId, contentHash])
+  @@index([tenantId, status, attemptedAt])
+}
+
+model SchoolModelSnapshot {
+  id        String   @id @default(uuid())
+  tenantId  String
+  version   Int
+  status    String   @default("active")
+  summary   String
+  entities  Json
+  riskMemory Json     @default("{}")
+  rules     Json
+  metrics   Json     @default("{}")
+  createdAt DateTime @default(now())
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  analyses    PostAiAnalysis[]
+
+  @@unique([tenantId, version])
+  @@unique([tenantId, id])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, createdAt])
+}
+
+model PostAiAnalysis {
+  id                String   @id @default(uuid())
+  tenantId          String
+  postId            String
+  modelSnapshotId   String?
+  mode              String   @default("assist")
+  version           Int      @default(1)
+  provider          String
+  model             String
+  status            String   @default("pending")
+  riskLevel         String?
+  confidence        Float?
+  categories        Json     @default("[]")
+  sensitiveFindings Json     @default("[]")
+  suggestedAction   String?
+  reasons           Json     @default("[]")
+  rewrittenText     String?
+  maskedText        String?
+  rejectionReason   String?
+  autoDecision      String?
+  autoDecisionReason String?
+  autoDecisionAt    DateTime?
+  autoDecisionExecuteAfter DateTime?
+  autoDecisionCancelledAt DateTime?
+  autoDecisionExecutingAt DateTime?
+  autoDecisionLeaseAt DateTime?
+  error             String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  post              Post     @relation(fields: [postId, tenantId], references: [id, tenantId], onDelete: Cascade)
+  snapshot          SchoolModelSnapshot? @relation(fields: [modelSnapshotId, tenantId], references: [id, tenantId], onDelete: Cascade)
+  feedback          AiFeedback[]
+
+  @@unique([postId, tenantId, version])
+  @@unique([tenantId, id])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, autoDecision, autoDecisionExecuteAfter])
+  @@index([tenantId, postId, createdAt])
+}
+
+
+model AiFeedback {
+  id           String   @id @default(uuid())
+  tenantId     String
+  postId       String
+  analysisId   String
+  reviewerId   String?
+  aiAction     String?
+  humanAction  String
+  humanComment String?
+  matched      Boolean
+  categories   Json     @default("[]")
+  createdAt    DateTime @default(now())
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  post         Post     @relation(fields: [postId, tenantId], references: [id, tenantId], onDelete: Cascade)
+  analysis     PostAiAnalysis @relation(fields: [analysisId, tenantId], references: [id, tenantId], onDelete: Cascade)
+  reviewer     User?    @relation(fields: [reviewerId], references: [id], onDelete: SetNull)
+
+  @@unique([analysisId])
+  @@unique([tenantId, id])
+  @@index([tenantId, createdAt])
+}
+
+model TenantFeedback {
+  id             String   @id @default(uuid())
+  tenantId       String
+  authorId       String
+  content        String
+  groupMessageId String?
+  createdAt      DateTime @default(now())
+  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  author         User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  messages       TenantFeedbackMessage[]
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, authorId, createdAt])
+  @@index([tenantId, groupMessageId])
+}
+
+// 意见对话消息：role=user 为投稿人，role=admin 为审核员/管理员回复。
+model TenantFeedbackMessage {
+  id          String         @id @default(uuid())
+  feedbackId  String
+  tenantId    String
+  role        String // user | admin
+  authorId    String?
+  authorLabel String?
+  content     String
+  createdAt   DateTime       @default(now())
+  feedback    TenantFeedback @relation(fields: [feedbackId], references: [id], onDelete: Cascade)
+
+  @@index([feedbackId, createdAt])
+  @@index([tenantId, createdAt])
+}
+
+/// 租户管理员 → Campux 开发/运维的意见建议（平台级意见箱）。
+/// 与 TenantFeedback（用户在墙内向审核员反馈）不同：这是墙管理员向平台提出的意见，
+/// 只有系统运维（system_operator）可以查看，提交时会邮件通知运维管理员。
+model PlatformFeedback {
+  id          String    @id @default(uuid())
+  tenantId    String
+  authorId    String
+  content     String
+  /// 邮件通知结果：成功时写 notifiedAt，失败时写 notifyError，便于运维核实是否漏收。
+  notifiedAt  DateTime?
+  notifyError String?
+  createdAt   DateTime  @default(now())
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  author      User      @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt])
+  @@index([tenantId, createdAt])
 }

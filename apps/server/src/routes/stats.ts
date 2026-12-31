@@ -1,15 +1,74 @@
 import type { FastifyInstance } from "fastify";
 import { requireReadyTenant } from "../lib/auth";
 import { prisma } from "../lib/prisma";
+import { readTenantPluginConfig } from "../lib/tenant-plugin-config";
 import { buildQZoneVisitorDailySeries, buildQZoneVisitorTargetSeries } from "../lib/qzone-visitor-stats";
 import { buildBotFriendDailySeries, buildBotFriendTargetSeries } from "../lib/bot-friend-stats";
 import { buildCreatedAtRange, buildPostRangeOverview } from "../lib/stats-post-overview";
+import { formatChinaDate } from "../lib/china-date";
 
 const dayMs = 24 * 60 * 60 * 1000;
 const chinaTimezoneOffsetHours = 8;
 const publishAttemptStatuses = ["queued", "running", "succeeded", "failed", "skipped"];
 
 export function registerStatsRoutes(app: FastifyInstance) {
+  app.get("/api/services/lingling", async (request, reply) => {
+    const context = await requireReadyTenant(request, reply, "submitter");
+    const tenantId = context.selectedTenant.id;
+    // 吉祥萌宠插件：未启用时直接拒绝，前端据此隐藏入口。
+    const pluginConfig = await readTenantPluginConfig(prisma, tenantId);
+    if (!pluginConfig.lingling.enabled) {
+      return reply.code(403).send({ message: "吉祥萌宠插件未开启" });
+    }
+    const now = new Date();
+    const tenant = await prisma.tenant.findUniqueOrThrow({
+      where: { id: tenantId },
+      select: { createdAt: true },
+    });
+    const totalPosts = await prisma.post.count({ where: { tenantId } });
+    const totalUsers = await prisma.tenantMembership.count({ where: { tenantId } });
+    const qzoneMetrics = await prisma.qZonePostMetric.findMany({
+      where: { tenantId },
+      select: {
+        visitorCount: true,
+        likeCount: true,
+        commentCount: true,
+        forwardCount: true,
+      },
+    });
+    const visitorCount = qzoneMetrics.reduce((sum, metric) => sum + (metric.visitorCount ?? 0), 0);
+    const likeCount = qzoneMetrics.reduce((sum, metric) => sum + (metric.likeCount ?? 0), 0);
+    const commentCount = qzoneMetrics.reduce((sum, metric) => sum + (metric.commentCount ?? 0), 0);
+    const forwardCount = qzoneMetrics.reduce((sum, metric) => sum + (metric.forwardCount ?? 0), 0);
+    const startedAt = tenant.createdAt;
+    const growthValue =
+      totalPosts * 0.4 +
+      commentCount * 0.5 +
+      visitorCount * 0.05 +
+      forwardCount * 0.75 +
+      likeCount * 0.15 +
+      totalUsers * 0.8 +
+      Math.max(1, Math.ceil((now.getTime() - startedAt.getTime()) / dayMs)) * 0.2;
+    return {
+      name: "下午茶",
+      // 小狗在墙面开通那天来到，生日固定为建站日；原来是 now 的日期，
+      // 每次请求都显示"今天"，看起来像没保存。
+      birthday: formatChinaDate(startedAt),
+      species: "萨摩耶",
+      gender: "♀",
+      intro: "这只萨摩耶小狗负责陪伴墙面成长，看到你的稿件也会偷偷开心。",
+      growthValue: Math.round(growthValue * 100) / 100,
+      breakdown: {
+        posts: totalPosts,
+        comments: commentCount,
+        visitors: visitorCount,
+        forwards: forwardCount,
+        likes: likeCount,
+        users: totalUsers,
+        runDays: Math.max(1, Math.ceil((now.getTime() - startedAt.getTime()) / dayMs)),
+      },
+    };
+  });
   app.get("/api/stats/tenant", async (request, reply) => {
     const context = await requireReadyTenant(request, reply, "reviewer");
     const tenantId = context.selectedTenant.id;

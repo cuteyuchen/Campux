@@ -1,10 +1,11 @@
 import type { AdminTab, AuthenticatedMe, MainTab, Pagination, PendingAttachment, PostItem, PostsTab, TenantMetadata } from "@/types/app";
-import type { NavItem } from "@/lib/app-model";
+import { canAccess, type NavItem } from "@/lib/app-model";
 import { AdminPage } from "@/features/admin/AdminPage";
 import { PostPage } from "@/features/posts/PostPage";
-import { PostsPage } from "@/features/posts/PostsPage";
+import { PostColorPresetsProvider, PostsPage } from "@/features/posts/PostsPage";
 import { StatsPage } from "@/features/stats/StatsPage";
 import { ServicesPage } from "@/features/services/ServicesPage";
+import { AiPage } from "@/features/ai/AiPage";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { DesktopSidebar } from "./DesktopSidebar";
 import { Header } from "./Header";
@@ -31,6 +32,13 @@ export function AppShell({
   pendingLimitBlocked,
   pendingLimitMessage,
   pendingAttachments,
+  topicQuery,
+  topicSuggestions,
+  selectedPostTags,
+  onTopicQueryChange,
+  onTopicClearAll,
+  onTopicAdd,
+  onTopicRemove,
   onActiveTabChange,
   onAdminTabChange,
   onAnonymousChange,
@@ -48,6 +56,7 @@ export function AppShell({
   onPostsPageChange,
   onRefreshTenantData,
   onRefreshMe,
+  onMergePromptSkipped,
   adminUserDetailTarget,
   onOpenAdminUserDetail,
   onAdminUserDetailTargetConsumed,
@@ -75,6 +84,13 @@ export function AppShell({
   pendingLimitBlocked: boolean;
   pendingLimitMessage: string | null;
   pendingAttachments: PendingAttachment[];
+  topicQuery: string;
+  topicSuggestions: Array<{ id: string; name: string; color: string; postCount: number }>;
+  selectedPostTags: Array<{ name: string; color?: string }>;
+  onTopicQueryChange: (value: string) => void;
+  onTopicClearAll: () => void;
+  onTopicAdd: (name: string) => void;
+  onTopicRemove: (name: string) => void;
   onActiveTabChange: (tab: MainTab) => void;
   onAdminTabChange: (tab: AdminTab) => void;
   onAnonymousChange: (value: boolean) => void;
@@ -92,6 +108,7 @@ export function AppShell({
   onPostsPageChange: (page: number) => void;
   onRefreshTenantData: () => Promise<void>;
   onRefreshMe: () => Promise<void>;
+  onMergePromptSkipped?: () => void;
   adminUserDetailTarget: { userId: string; nonce: number } | null;
   onOpenAdminUserDetail: (userId: string) => void;
   onAdminUserDetailTargetConsumed: () => void;
@@ -107,16 +124,17 @@ export function AppShell({
           me={me}
           navItems={navItems}
           selectedTenant={me.currentTenant}
+          showPet={metadata.enableLingling}
           onLogout={onLogout}
           onOpenOps={onOpenOps}
           onSelectTenant={onSelectTenant}
         />
 
-        <div className="flex h-dvh w-full flex-col overflow-hidden bg-background md:mx-auto md:max-w-[980px] md:border-x md:border-slate-200">
-          <Header me={me} selectedTenant={me.currentTenant} onLogout={onLogout} onOpenOps={onOpenOps} onSelectTenant={onSelectTenant} />
+        <div className="flex h-dvh w-full flex-col overflow-hidden bg-background md:mx-auto md:max-w-[980px] md:border-x md:border-border">
+          <Header me={me} selectedTenant={me.currentTenant} showPet={metadata.enableLingling} onLogout={onLogout} onOpenOps={onOpenOps} onSelectTenant={onSelectTenant} />
 
           <main className="min-h-0 flex-1 overflow-hidden">
-            <TabsContent value="post" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=inactive]:hidden">
+            <TabsContent value="post" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
               <PostPage
                 busy={busy}
                 loading={dataLoading}
@@ -132,6 +150,13 @@ export function AppShell({
                 pendingLimitMessage={pendingLimitMessage}
                 selectedTenant={me.currentTenant}
                 pendingAttachments={pendingAttachments}
+                topicQuery={topicQuery}
+                topicSuggestions={topicSuggestions}
+                selectedPostTags={selectedPostTags}
+                onTopicQueryChange={onTopicQueryChange}
+                onTopicClearAll={onTopicClearAll}
+                onTopicAdd={onTopicAdd}
+                onTopicRemove={onTopicRemove}
                 onAnonymousChange={onAnonymousChange}
                 onAnonymousAvatarChange={onAnonymousAvatarChange}
                 onPublishImmediatelyChange={onPublishImmediatelyChange}
@@ -145,53 +170,83 @@ export function AppShell({
               />
             </TabsContent>
 
-            <TabsContent value="posts" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=inactive]:hidden">
-              <PostsPage
-                tenantId={me.currentTenant.id}
-                posts={posts}
-                currentRole={me.currentMembership.role}
-                activeTab={postsTab}
-                minePagination={postsPagination}
-                mineLoading={dataLoading}
-                autoFollowOwnPosts={me.user.autoFollowOwnPosts}
-                enableMarkdownRender={metadata.enableMarkdownRender}
-                publishMode={metadata.publishMode}
-                onMinePageChange={onPostsPageChange}
-                onTabChange={onPostsTabChange}
-                onRefresh={onRefreshTenantData}
-                onRefreshMe={onRefreshMe}
-              />
+            <TabsContent value="posts" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
+              <PostColorPresetsProvider
+                bgColorPresets={metadata.availableBgColors}
+                textColorPresets={metadata.availableTextColors}
+              >
+                <PostsPage
+                  tenantId={me.currentTenant.id}
+                  posts={posts}
+                  currentRole={me.currentMembership.role}
+                  activeTab={postsTab}
+                  visible={activeTab === "posts"}
+                  minePagination={postsPagination}
+                  mineLoading={dataLoading}
+                  autoFollowOwnPosts={me.user.autoFollowOwnPosts}
+                  enableMarkdownRender={metadata.enableMarkdownRender}
+                  publishMode={metadata.publishMode}
+                  enableFeedback={metadata.enableFeedback}
+                  enableGraduation={metadata.enableGraduation}
+                  enableCampaigns={metadata.enableCampaigns}
+                  enableTodayInHistory={metadata.enableTodayInHistory}
+                  enableCommentManagement={metadata.enableCommentManagement}
+                  allowUserDeleteOwnPostComments={metadata.allowUserDeleteOwnPostComments}
+                  enableWebComments={metadata.enableWebComments}
+                  enableCommentQzoneSync={metadata.enableCommentQzoneSync}
+                  onMinePageChange={onPostsPageChange}
+                  onTabChange={onPostsTabChange}
+                  onRefresh={onRefreshTenantData}
+                  onRefreshMe={onRefreshMe}
+                />
+              </PostColorPresetsProvider>
             </TabsContent>
 
-            <TabsContent value="services" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=inactive]:hidden">
-              <ServicesPage me={me} metadata={metadata} loading={dataLoading} onProfileSaved={onRefreshMe} />
-            </TabsContent>
-
-            <TabsContent value="stats" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=inactive]:hidden">
-              <StatsPage tenantId={me.currentTenant.id} loading={dataLoading} currentRole={me.currentMembership.role} onOpenUserDetail={onOpenAdminUserDetail} />
-            </TabsContent>
-
-            <TabsContent value="admin" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=inactive]:hidden">
-              <AdminPage
-                activeTab={adminTab}
-                currentUserId={me.user.id}
-                currentSystemRole={me.user.systemRole}
-                selectedTenant={me.currentTenant}
+            <TabsContent value="services" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
+              <ServicesPage
+                me={me}
                 metadata={metadata}
-                detailTarget={adminUserDetailTarget}
-                onDetailTargetConsumed={onAdminUserDetailTargetConsumed}
-                onTabChange={onAdminTabChange}
-                onOpenPostDetail={onOpenPostDetailFromAdmin}
-                onSaved={async () => {
-                  await Promise.all([onRefreshMe(), onRefreshTenantData()]);
-                }}
+                loading={dataLoading}
+                onProfileSaved={onRefreshMe}
+                onMergePromptSkipped={onMergePromptSkipped}
               />
             </TabsContent>
+
+            {canAccess(me.currentMembership.role, "admin") ? (
+              <TabsContent value="ai" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
+                <AiPage me={me} />
+              </TabsContent>
+            ) : null}
+
+            {canAccess(me.currentMembership.role, "reviewer") ? (
+              <TabsContent value="stats" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
+                <StatsPage tenantId={me.currentTenant.id} loading={dataLoading} currentRole={me.currentMembership.role} onOpenUserDetail={onOpenAdminUserDetail} />
+              </TabsContent>
+            ) : null}
+
+            {canAccess(me.currentMembership.role, "admin") ? (
+              <TabsContent value="admin" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
+                <AdminPage
+                  activeTab={adminTab}
+                  currentUserId={me.user.id}
+                  currentSystemRole={me.user.systemRole}
+                  selectedTenant={me.currentTenant}
+                  metadata={metadata}
+                  detailTarget={adminUserDetailTarget}
+                  onDetailTargetConsumed={onAdminUserDetailTargetConsumed}
+                  onTabChange={onAdminTabChange}
+                  onOpenPostDetail={onOpenPostDetailFromAdmin}
+                  onSaved={async () => {
+                    await Promise.all([onRefreshMe(), onRefreshTenantData()]);
+                  }}
+                />
+              </TabsContent>
+            ) : null}
           </main>
         </div>
       </div>
 
-      <MobileTabBar navItems={navItems} />
+      <MobileTabBar navItems={navItems} value={activeTab} onValueChange={onActiveTabChange} />
     </Tabs>
   );
 }

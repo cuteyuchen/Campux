@@ -1,5 +1,6 @@
 import type { FastifyBaseLogger } from "fastify";
 import { prisma } from "./prisma";
+import { isQZoneProtocolAutoRefreshCooldownError, isQZoneProtocolAutoRefreshTransientError } from "./qzone-auto-refresh";
 import { decryptJson } from "./secret-json";
 import { parseQZoneVisitorCounts, qzoneVisitorSnapshotDate } from "./qzone-visitor-stats";
 import { tenantRuntimeRelationFilter } from "./tenant-runtime";
@@ -18,9 +19,26 @@ type QZoneCookieNotifier = {
 export const qzoneCookieHealthStatuses = ["unchecked", "available", "invalid"] as const;
 export type QZoneCookieHealthStatus = (typeof qzoneCookieHealthStatuses)[number];
 
+/**
+ * 单次登录态检测的结果：
+ * - available / invalid：拿到了确定结论；
+ * - transient：检测本身失败（网络抖动、超时、网关非 200、响应不可解析），
+ *   不能证明登录态失效。此时不应改动 session 的 healthStatus，也不计入连续失败，
+ *   否则 QZone 对检测端点限流时会把可用的 cookies 误判为失效，
+ *   连锁触发虚假的 bot 异常告警和发布任务无限等待（网站一直“发布中”）。
+ */
+export type QZoneCookieHealthCheckResult = {
+  status: "available" | "invalid" | "transient";
+  message: string;
+  visitorCounts?: {
+    todayCount: number;
+    totalCount: number;
+  };
+};
+
 const visitorAmountUrl =
   "https://h5.qzone.qq.com/proxy/domain/g.qzone.qq.com/cgi-bin/friendshow/cgi_get_visitor_more?uin={uin}&mask=7&g_tk={gtk}&page=1&fupdate=1&clear=1";
-export async function checkQZoneCookieHealth(cookies: Record<string, string>, fallbackUin: string) {
+export async function checkQZoneCookieHealth(cookies: Record<string, string>, fallbackUin: string): Promise<QZoneCookieHealthCheckResult> {
   const pSkey = cookies.p_skey;
   const uin = normalizeQqUin(cookies.uin ?? fallbackUin);
   if (!pSkey) {
@@ -49,13 +67,21 @@ export async function checkQZoneCookieHealth(cookies: Record<string, string>, fa
     });
     const text = await response.text();
     if (!response.ok) {
+      // HTTP 层异常（网关/WAF/限流）不代表登录态失效，视为检测暂时不可用。
       return {
-        status: "invalid" as const,
-        message: `QZone 检测失败：HTTP ${response.status}`,
+        status: "transient",
+        message: `登录态检测暂时不可用：QZone 检测接口 HTTP ${response.status}`,
       };
     }
 
     const payload = parseQZoneCallbackJson(text);
+    if (!payload) {
+      // 响应体无法解析（可能是限流页/风控页），同样不作为登录态失效的依据。
+      return {
+        status: "transient",
+        message: "登录态检测暂时不可用：QZone 检测接口没有返回可解析的数据",
+      };
+    }
     const data = payload?.data;
     const visitorCounts = parseQZoneVisitorCounts(data);
     if (visitorCounts) {
@@ -66,15 +92,38 @@ export async function checkQZoneCookieHealth(cookies: Record<string, string>, fa
       };
     }
 
-    const message = typeof payload?.message === "string" ? payload.message : typeof payload?.msg === "string" ? payload.msg : "QZone 没有返回有效访客数据";
+    const message = typeof payload?.message === "string" && payload.message
+      ? payload.message
+      : typeof payload?.msg === "string" ? payload.msg : "";
+    const code = typeof payload?.code === "number" ? payload.code : null;
+    if (isQZoneLoginFailureMessage(message)) {
+      return {
+        status: "invalid" as const,
+        message: message || "QZone 登录态已失效",
+      };
+    }
+    if (code === 0) {
+      // 实测部分账号（含 NapCat 协议取到的 cookies）检测接口会返回 {"code":0,"message":"succ"}
+      // 而不带访客统计。code 0 说明请求本身通过了 QZone 登录校验（真正失效会返回 login error），
+      // 因此直接判可用，只是本次没有访客数据可记录。
+      return {
+        status: "available" as const,
+        message: `可用（本次未返回访客统计${message ? `：${message}` : ""}）`,
+      };
+    }
+    // 非 0 的业务错误码（限流/风控等）与无法识别的响应：不能证明登录态失效，按暂时不可用处理，
+    // 不累计失败次数，也不会触发误导性的失效告警。
     return {
-      status: "invalid" as const,
-      message,
+      status: "transient",
+      message: code === null
+        ? `登录态检测暂时不可用：QZone 返回了无法识别的数据${message ? `（${message}）` : ""}`
+        : `登录态检测暂时不可用：QZone 返回 code ${code}${message ? `（${message}）` : ""}`,
     };
   } catch (caught) {
+    // 超时/网络异常属于检测本身的失败，不能据此判定登录态失效。
     return {
-      status: "invalid" as const,
-      message: caught instanceof Error ? caught.message : "QZone cookies 检测失败",
+      status: "transient",
+      message: `登录态检测暂时不可用：${caught instanceof Error ? caught.message : "QZone cookies 检测失败"}`,
     };
   }
 }
@@ -103,16 +152,38 @@ export async function checkAndUpdateQZoneSession(sessionId: string) {
         message: error instanceof Error ? `cookies 解析失败：${error.message}` : "QZone cookies 解析失败",
       };
     }
+    // 检测期间会话可能被协议刷新并发替换：只对“仍是同一套 cookies”的会话应用结果，
+    // 否则针对旧 cookies 的迟到结论会把刷新后的新会话误标为失效（阻塞发布/再触发刷新/误告警）。
+    const current = await transaction.botSession.findUnique({
+      where: {
+        id: session.id,
+      },
+      select: {
+        cookies: true,
+        healthStatus: true,
+      },
+    });
+    if (!current || JSON.stringify(current.cookies) !== JSON.stringify(session.cookies)) {
+      return null;
+    }
+    // transient（检测接口抖动）只记录检测时间和消息，不改写 healthStatus、不累计失败次数：
+    // 上一次的“可用/失效”结论仍然有效，避免限流窗口里把可用 cookies 误标为失效。
+    // 例外：历史上被误标为 invalid 的会话在检测持续 transient 时降回 unchecked，
+    // 让发布尝试直接验证 cookies（发布结果本身就是更可靠的检测），避免旧结论把发布永久卡死。
     const updated = await transaction.botSession.update({
     where: {
       id: session.id,
     },
     data: {
-      healthStatus: result.status,
+      ...(result.status === "transient"
+        ? current.healthStatus === "invalid"
+          ? { healthStatus: "unchecked" }
+          : {}
+        : { healthStatus: result.status }),
       healthCheckedAt: new Date(),
       healthMessage: result.message,
-      healthFailureCount: result.status === "invalid" ? { increment: 1 } : 0,
-      ...(result.status === "available" ? { healthInvalidNotifiedAt: null } : {}),
+      ...(result.status === "invalid" ? { healthFailureCount: { increment: 1 } } : {}),
+      ...(result.status === "available" ? { healthFailureCount: 0, healthInvalidNotifiedAt: null } : {}),
     },
   });
 
@@ -197,6 +268,9 @@ export async function evaluateQZoneSessionHealth(
     return updated;
   }
 
+  // 检测接口临时不可用时保持未确认状态，不创建失效事件。
+  if (updated.healthStatus !== "invalid") return updated;
+
   const refreshTarget = await prisma.publishTarget.findFirst({
     where: {
       botAccountId: updated.botAccountId,
@@ -221,6 +295,14 @@ export async function evaluateQZoneSessionHealth(
       }
       autoRefreshError = refreshed?.healthMessage ? `协议自动刷新后 cookies 仍不可用：${refreshed.healthMessage}` : "协议自动刷新后没有拿到可用 cookies";
     } catch (error) {
+      if (isQZoneProtocolAutoRefreshTransientError(error) || isQZoneProtocolAutoRefreshCooldownError(error)) {
+        // 本次没有真正完成刷新，允许下次心跳重试，避免将重连窗口作为故障通知。
+        await prisma.botSession.updateMany({
+          where: { id: updated.id, healthStatus: "invalid", healthCheckedAt: updated.healthCheckedAt },
+          data: { healthFailureCount: 0 },
+        });
+        return updated;
+      }
       autoRefreshError = toErrorMessage(error);
     }
   } else if (shouldAttemptAutoRefresh && !refreshTarget) {
@@ -295,10 +377,22 @@ function parseQZoneCallbackJson(text: string) {
   const trimmed = text.trim();
   const jsonText = trimmed.startsWith("_Callback(") ? trimmed.replace(/^_Callback\(/, "").replace(/\);?$/, "") : trimmed;
   try {
-    return JSON.parse(jsonText) as { data?: unknown; message?: unknown; msg?: unknown };
+    return JSON.parse(jsonText) as { code?: unknown; data?: unknown; message?: unknown; msg?: unknown };
   } catch {
     return null;
   }
+}
+
+/** QZone 明确的登录态失效错误特征（实测如 code: -87998, message: "login error"）。 */
+function isQZoneLoginFailureMessage(message: string) {
+  const normalized = message.toLowerCase();
+  return (
+    normalized.includes("login error") ||
+    normalized.includes("not login") ||
+    message.includes("未登录") ||
+    message.includes("重新登录") ||
+    message.includes("请登录")
+  );
 }
 
 function normalizeQqUin(value: string) {

@@ -8,9 +8,45 @@
  * 风格倾向：简洁、优美、幽默、温暖、活泼。
  */
 
+import { DEFAULT_PRIVATE_POST_KEYWORDS, type PrivatePostKeywords } from "./private-posting";
+
 function pick<T>(items: T[]): T {
   return items[Math.floor(Math.random() * items.length)]!;
 }
+
+/**
+ * 根据管理员在插件配置里保存的自定义语句生成消息池。
+ * 支持占位符：{id}（稿件编号）、{reason}（原因/失败信息）、{target}（发布目标）、{externalId}（外部 ID）。
+ * 未配置或全部为空时返回 null，调用方回退到内置默认池。
+ */
+function buildCustomTemplates(
+  customMessages: string[] | undefined,
+): Array<(vars?: Record<string, unknown>) => string> | null {
+  const entries = (customMessages ?? []).map((item) => item.trim()).filter((item) => item.length > 0);
+  if (entries.length === 0) return null;
+  return entries.map((template) => (vars?: Record<string, unknown>) => {
+    let output = template;
+    for (const [key, value] of Object.entries(vars ?? {})) {
+      output = output.split(`{${key}}`).join(String(value));
+    }
+    return output;
+  });
+}
+
+function renderCustom(
+  templates: Array<(vars?: Record<string, unknown>) => string> | null,
+  fallback: () => string,
+  vars?: Record<string, unknown>,
+): string {
+  if (templates && templates.length > 0) return pick(templates)(vars);
+  return fallback();
+}
+
+/**
+ * 自定义语句由调用方按租户显式传入（`customMessages` 参数），
+ * 不再用模块级全局保存：同一进程里多个租户的消息会并发格式化，
+ * 全局表会被相邻租户的读取覆盖，导致串用他人语句。
+ */
 
 /**
  * 转义 QQ/OneBot CQ 码，防止投稿文本中的 [CQ:...] 被解析为消息段。
@@ -30,11 +66,11 @@ const submissionSuccessStylish = [
   submissionSuccessDefault,
 ];
 
-export function formatSubmissionSuccess(displayId: number, stylishEnabled = false): string {
+export function formatSubmissionSuccess(displayId: number, stylishEnabled = false, customMessages?: string[]): string {
   if (!stylishEnabled) return submissionSuccessDefault(displayId);
-  return pick(submissionSuccessStylish)(displayId);
+  const custom = buildCustomTemplates(customMessages);
+  return renderCustom(custom, () => pick(submissionSuccessStylish)(displayId), { id: displayId });
 }
-
 // ── 审核通过 ──────────────────────────────────────────
 
 const reviewApprovedDefault = (id: number) => `您的稿件 #${id} 已通过审核`;
@@ -48,9 +84,10 @@ const reviewApprovedStylish = [
   reviewApprovedDefault,
 ];
 
-export function formatReviewApproved(displayId: number, stylishEnabled = false): string {
+export function formatReviewApproved(displayId: number, stylishEnabled = false, customMessages?: string[]): string {
   if (!stylishEnabled) return reviewApprovedDefault(displayId);
-  return pick(reviewApprovedStylish)(displayId);
+  const custom = buildCustomTemplates(customMessages);
+  return renderCustom(custom, () => pick(reviewApprovedStylish)(displayId), { id: displayId });
 }
 
 // ── 审核拒绝 ──────────────────────────────────────────
@@ -66,9 +103,10 @@ const reviewRejectedStylish = [
   reviewRejectedDefault,
 ];
 
-export function formatReviewRejected(displayId: number, reason = "审核拒绝", stylishEnabled = false): string {
+export function formatReviewRejected(displayId: number, reason = "审核拒绝", stylishEnabled = false, customMessages?: string[]): string {
   if (!stylishEnabled) return reviewRejectedDefault(displayId, reason);
-  return pick(reviewRejectedStylish)(displayId, reason);
+  const custom = buildCustomTemplates(customMessages);
+  return renderCustom(custom, () => pick(reviewRejectedStylish)(displayId, reason), { id: displayId, reason });
 }
 
 // ── 撤回成功（通知作者） ───────────────────────────────
@@ -83,9 +121,10 @@ const recallSuccessStylish = [
   recallSuccessDefault,
 ];
 
-export function formatRecallSuccess(displayId: number, stylishEnabled = false): string {
+export function formatRecallSuccess(displayId: number, stylishEnabled = false, customMessages?: string[]): string {
   if (!stylishEnabled) return recallSuccessDefault(displayId);
-  return pick(recallSuccessStylish)(displayId);
+  const custom = buildCustomTemplates(customMessages);
+  return renderCustom(custom, () => pick(recallSuccessStylish)(displayId), { id: displayId });
 }
 
 // ── 撤回拒绝（通知作者） ───────────────────────────────
@@ -115,9 +154,10 @@ const publishSuccessStylish = [
   publishSuccessDefault,
 ];
 
-export function formatPublishSuccess(displayId: number, externalId: string, stylishEnabled = false): string {
+export function formatPublishSuccess(displayId: number, externalId: string, stylishEnabled = false, customMessages?: string[]): string {
   if (!stylishEnabled) return publishSuccessDefault(displayId, externalId);
-  return pick(publishSuccessStylish)(displayId, externalId);
+  const custom = buildCustomTemplates(customMessages);
+  return renderCustom(custom, () => pick(publishSuccessStylish)(displayId, externalId), { id: displayId, externalId });
 }
 
 /** 投稿人私聊：发布成功（不含外部 ID / 墙号细节） */
@@ -177,6 +217,21 @@ export function formatPublishFailed(displayId: number, needsLogin: boolean, styl
 
 export const publishFailedLoginHint = "请在群内发送 #登录 或 #扫码登录 重新登录后，再重试发布。";
 
+// ── 发布自动刷新后重试 ────────────────────────────────
+
+const publishRetryScheduledDefault = (id: number) => `已自动刷新 QZone cookies，将自动重试发布：#${id}`;
+
+const publishRetryScheduledStylish = [
+  (id: number) => `🔄 稿件 #${id} 已自动刷新 QZone cookies，稍后自动重试。`,
+  (id: number) => `♻️ #${id} 的 QZone cookies 已自动刷新，马上重新发布~`,
+  publishRetryScheduledDefault,
+];
+
+export function formatPublishRetryScheduled(displayId: number, stylishEnabled = false): string {
+  if (!stylishEnabled) return publishRetryScheduledDefault(displayId);
+  return pick(publishRetryScheduledStylish)(displayId);
+}
+
 // ── 发布等待 cookies ──────────────────────────────────
 
 const publishWaitingDefault = (id: number) => `发表等待：#${id}`;
@@ -196,8 +251,8 @@ export const publishWaitingResumeHint = "系统不会继续发布这条稿件，
 
 // ── 注册成功 ──────────────────────────────────────────
 
-const formatPostingEntryGuidance = (loginUrl: string) => [
-  "发送“投稿”开始对话投稿。",
+const formatPostingEntryGuidance = (loginUrl: string, trigger = "投稿") => [
+  `发送“${trigger}”开始对话投稿。`,
   `也可以登录网站投稿：${loginUrl}`,
   "网页登录账号是你的 QQ 号，密码是机器人回复的密码，不是 QQ 密码。忘记密码请向机器人发送“重置密码”。",
 ].join("\n");
@@ -373,6 +428,26 @@ export function formatPrivatePostBodyStart(stylishEnabled = false, aiIntakeEnabl
   return pick(privatePostBodyStartStylish);
 }
 
+// ── 对话投稿直接开始（触发后不再追问匿名/实名） ──────
+
+function privatePostModeWord(anonymous: boolean): string {
+  return anonymous ? "匿名" : "实名";
+}
+
+const privatePostDraftStartedPlain = (anonymous: boolean) =>
+  `已开始收集稿件，当前按${privatePostModeWord(anonymous)}发布。直接发文字或图片补充内容：发「结束」提交，发「撤回」删上一条，发「取消」放弃；发「${anonymous ? "实名" : "匿名"}」可以随时切换。`;
+
+const privatePostDraftStartedStylish = (anonymous: boolean) => [
+  `📝 开始啦，当前按${privatePostModeWord(anonymous)}投稿~ 直接发内容，发「结束」提交，发「${anonymous ? "实名" : "匿名"}」可切换。`,
+  `✨ 已经在收稿了（${privatePostModeWord(anonymous)}）。发「结束」提交，发「撤回」删上一条，想换方式就发「${anonymous ? "实名" : "匿名"}」。`,
+  privatePostDraftStartedPlain(anonymous),
+];
+
+export function formatPrivatePostDraftStarted(anonymous: boolean, stylishEnabled = false): string {
+  if (!stylishEnabled) return privatePostDraftStartedPlain(anonymous);
+  return pick(privatePostDraftStartedStylish(anonymous));
+}
+
 // ── 对话投稿追加确认（简短版，不重复完整内容） ────────
 
 const privatePostAppendAckDefault = "已添加，完成后说“结束”。发送“撤回”可撤回上一条。";
@@ -417,6 +492,32 @@ const cookiesRefreshedStylish = [
 export function formatCookiesRefreshed(count: number, stylishEnabled = false): string {
   if (!stylishEnabled) return cookiesRefreshedDefault(count);
   return pick(cookiesRefreshedStylish)(count);
+}
+
+const cookiesRefreshedInvalidDefault = (count: number, reason: string) =>
+  `QZone cookies 已刷新（${count} 项），但登录态检测仍未通过：${reason}。请尝试 #扫码登录 或检查墙号登录状态。`;
+
+const cookiesRefreshedInvalidStylish = [
+  (count: number, reason: string) => `😥 cookies 刷新了（${count} 项），但 QZone 那边还是说没登录（${reason}）。试试 #扫码登录 或检查墙号登录状态吧。`,
+  cookiesRefreshedInvalidDefault,
+];
+
+export function formatCookiesRefreshedInvalid(count: number, reason: string, stylishEnabled = false): string {
+  if (!stylishEnabled) return cookiesRefreshedInvalidDefault(count, reason);
+  return pick(cookiesRefreshedInvalidStylish)(count, reason);
+}
+
+const cookiesRefreshedUnverifiedDefault = (count: number) =>
+  `QZone cookies 已刷新（${count} 项），但登录态检测暂时没有给出明确结果，系统会继续自动复查。`;
+
+const cookiesRefreshedUnverifiedStylish = [
+  (count: number) => `🍪 cookies 已刷新（${count} 项），不过检测接口这次没给出明确结果，稍后会继续自动复查~`,
+  cookiesRefreshedUnverifiedDefault,
+];
+
+export function formatCookiesRefreshedUnverified(count: number, stylishEnabled = false): string {
+  if (!stylishEnabled) return cookiesRefreshedUnverifiedDefault(count);
+  return pick(cookiesRefreshedUnverifiedStylish)(count);
 }
 
 const cookiesAutoRefreshedDefault = () => `QZone cookies 已通过协议自动刷新。`;
@@ -507,10 +608,10 @@ export function formatNewPostReviewNotification(
     : "单发";
   const authorLine = anonymous
     ? `投稿人：匿名（QQ ${qqUin.toString()}）`
-    : `投稿人：${authorDisplay}（QQ ${qqUin.toString()}）`;
+    : `投稿人：${escapeCqCode(authorDisplay)}（QQ ${qqUin.toString()}）`;
 
   return [
-    `📮 ${tenantName} 新稿件`,
+    `📮 ${escapeCqCode(tenantName)} 新稿件`,
     `编号：#${displayId}`,
     authorLine,
     `来源：${channelLabel}`,
@@ -536,8 +637,10 @@ export function formatRecallRequestNotification(
   const prefix = stylishEnabled ? "↩️ " : "";
   return [
     `${prefix}稿件申请撤回：#${displayId}`,
-    `申请人：${authorName}（QQ ${qqUin.toString()}）`,
-    `理由：${reason}`,
+    `申请人：${escapeCqCode(authorName)}（QQ ${qqUin.toString()}）`,
+    `理由：${escapeCqCode(reason)}`,
+    `同意撤回：#撤回通过 ${displayId}`,
+    `拒绝撤回：#撤回拒绝 <理由> ${displayId}`,
     "引用本消息回复“过/通过”可同意撤回，回复“拒/拒绝”可拒绝；也可以在稿件页面处理。",
     "同意后系统会把每个 QZone 发布目标设置为仅自己可见。",
   ].join("\n");
@@ -763,7 +866,7 @@ export function formatPrivatePostContinuePrompt(stylishEnabled = false): string 
 
 // ── 对话投稿最终确认 ──────────────────────────────────
 
-function formatPrivatePostPreview(text: string, attachmentCount: number) {
+function formatPrivatePostPreview(text: string, attachmentCount: number, anonymous?: boolean) {
   const trimmed = text.trim();
   const parts = ["请确认投稿内容："];
   if (trimmed) {
@@ -772,13 +875,56 @@ function formatPrivatePostPreview(text: string, attachmentCount: number) {
   if (attachmentCount > 0) {
     parts.push("", `图片：${attachmentCount} 张`);
   }
+  if (anonymous !== undefined) {
+    parts.push("", `投稿方式：${anonymous ? "匿名" : "实名"}`);
+  }
   return parts.join("\n");
 }
 
-export function formatPrivatePostConfirmPrompt(text: string, attachmentCount: number, aiIntakeEnabled = false): string {
-  void aiIntakeEnabled;
-  const actionHint = "回复“确认”提交，回复“取消”放弃。\n需要修改可继续发送内容；发送“撤回”可撤回上一条。";
-  return [formatPrivatePostPreview(text, attachmentCount), "", actionHint].join("\n");
+/** 二次确认提示：显示当前是匿名还是实名，避免用户到最后一步才发现投错身份。 */
+export function formatPrivatePostConfirmPrompt(
+  text: string,
+  attachmentCount: number,
+  aiIntakeEnabled = false,
+  anonymous?: boolean,
+): string {
+  const actionHint = [
+    "回复“确认”提交，回复“取消”放弃。",
+    "需要修改可继续发送内容；发送“撤回”可撤回上一条。",
+    ...(aiIntakeEnabled ? ["回复“修改”可以返回草稿。"] : []),
+  ].join("\n");
+  return [formatPrivatePostPreview(text, attachmentCount, anonymous), "", actionHint].join("\n");
+}
+
+// ── 对话投稿模式切换回执（关键词切换匿名/实名）──────────
+
+const privatePostModeSelectedPlain = (anonymous: boolean) =>
+  `已切换为${anonymous ? "匿名" : "实名"}投稿，继续发送正文或图片即可。`;
+
+const privatePostModeSelectedStylish = [
+  (anonymous: boolean) => `✨ 收到，已经切成${anonymous ? "匿名" : "实名"}投稿啦~ 继续发正文或图片就行`,
+  (anonymous: boolean) => `✅ 已改为${anonymous ? "匿名" : "实名"}投稿，接着发内容吧`,
+];
+
+export function formatPrivatePostModeSelected(anonymous: boolean, stylishEnabled = false): string {
+  if (!stylishEnabled) return privatePostModeSelectedPlain(anonymous);
+  return pick(privatePostModeSelectedStylish)(anonymous);
+}
+
+/** 二次确认阶段补充正文/图片后的回执：既确认「真的收到了」，也给下一步。 */
+export function formatPrivatePostConfirmAppendAck(text: string, attachmentCount: number, aiIntakeEnabled = false): string {
+  const trimmed = text.trim();
+  const summary = [
+    trimmed ? `正文 ${trimmed.length} 字` : null,
+    attachmentCount > 0 ? `图片 ${attachmentCount} 张` : null,
+  ].filter(Boolean).join(" · ");
+  const actionHint = aiIntakeEnabled
+    ? "确认无误直接跟我说发布就行；还要改就继续发。"
+    : "确认发布请发「确认」；还要改就继续发。";
+  if (!trimmed && attachmentCount === 0) {
+    return [`已补充：${summary || "内容已更新"}`, "", "请发送正文或图片。"].join("\n");
+  }
+  return [`已补充：${summary || "内容已更新"}`, "", actionHint].join("\n");
 }
 
 // ── 对话投稿取消提示 ──────────────────────────────────
@@ -798,38 +944,65 @@ export function formatPrivatePostCancelled(stylishEnabled = false): string {
 
 // ── 对话投稿帮助 ──────────────────────────────────────
 
-const privateHelpDefault = [
-  "发送“投稿”开始对话投稿。",
-  "也可以登录网站投稿：https://xxyg.cuteyuchen.top",
-  "网页登录账号是你的 QQ 号，密码是机器人回复的密码，不是 QQ 密码。忘记密码请向机器人发送“重置密码”。",
-  "发送“指令”查看全部功能。",
-].join("\n");
-
-const privateHelpStylish = [
-  `📮 ${privateHelpDefault}`,
-  privateHelpDefault,
-];
-
-export function formatPrivateHelp(stylishEnabled = false): string {
-  if (!stylishEnabled) return privateHelpDefault;
-  return pick(privateHelpStylish);
+/** 关键词太长时只列前几个，避免一条私信长得没法读。 */
+function describeKeywords(keywords: string[] | undefined, fallback: string[], limit = 4): string {
+  const cleaned = (keywords ?? fallback)
+    .map((keyword) => keyword.trim())
+    .filter(Boolean);
+  if (cleaned.length === 0) return "";
+  const shown = cleaned.slice(0, limit).join(" / ");
+  return cleaned.length > limit ? `${shown} 等` : shown;
 }
 
-const privateCommandHelpDefault = [
-  "可用指令：",
-  "投稿：开始对话投稿",
-  "稿件：查看最近 5 条投稿",
-  "撤回：查看可处理稿件",
-  "撤回 编号 [理由]：取消或申请撤回自己的稿件，例如“撤回 12 内容有误”",
-  "重置密码：重置登录密码",
-  "",
-  "投稿过程中：匿名、实名、撤回上一条、结束、确认、取消",
-  "也可以登录网站投稿：https://xxyg.cuteyuchen.top",
-  "网页登录账号是你的 QQ 号，密码是机器人回复的密码，不是 QQ 密码。忘记密码请向机器人发送“重置密码”。",
-].join("\n");
+function privateHelpLines(keywords: PrivatePostKeywords): string[] {
+  const start = describeKeywords(keywords.start, DEFAULT_PRIVATE_POST_KEYWORDS.start);
+  const anonymous = describeKeywords(keywords.anonymous, DEFAULT_PRIVATE_POST_KEYWORDS.anonymous, 3);
+  const realname = describeKeywords(keywords.realname, DEFAULT_PRIVATE_POST_KEYWORDS.realname, 3);
+  const undo = describeKeywords(keywords.undo, DEFAULT_PRIVATE_POST_KEYWORDS.undo, 3);
+  const finish = describeKeywords(keywords.finish, DEFAULT_PRIVATE_POST_KEYWORDS.finish, 3);
+  const cancel = describeKeywords(keywords.cancel, DEFAULT_PRIVATE_POST_KEYWORDS.cancel, 3);
+  const confirm = describeKeywords(keywords.confirm, DEFAULT_PRIVATE_POST_KEYWORDS.confirm, 4);
 
-export function formatPrivateCommandHelp(stylishEnabled = false): string {
-  return stylishEnabled ? `📋 ${privateCommandHelpDefault}` : privateCommandHelpDefault;
+  const lines: string[] = ["可用指令：", ""];
+  lines.push("【投稿】");
+  if (start) lines.push(`· ${start}：开始对话投稿，下一句发正文或图片`);
+  lines.push("· 单发 / 批量 —— 按提示选择发布方式");
+  const modeWords = [anonymous && `匿名（${anonymous}）`, realname && `实名（${realname}）`].filter(Boolean).join(" / ");
+  if (modeWords) lines.push(`· ${modeWords} —— 选择投稿方式，默认匿名`);
+  if (undo) lines.push(`· ${undo} —— 删掉上一条内容`);
+  if (finish) lines.push(`· ${finish} —— 提交稿件，发出前会先请你确认`);
+  if (cancel) lines.push(`· ${cancel} —— 放弃这次投稿`);
+  if (confirm) lines.push(`· ${confirm} —— 确认发布`);
+
+  lines.push("", "【自己的稿件】");
+  lines.push("· 稿件：查看最近 5 条投稿");
+  lines.push("· 撤回：查看可处理稿件");
+  lines.push("· 撤回 编号 [理由]：取消或申请撤回自己的稿件，例如“撤回 12 内容有误”");
+  lines.push("· #取消 <稿件编号> —— 取消还在审核中的稿件");
+  lines.push("· #撤回 <稿件编号> —— 申请撤回已发布的稿件，审核通过后设为仅自己可见");
+  lines.push("· #撤回 <理由> <稿件编号> —— 连同理由一起申请，例如「#撤回 发错图了 42」");
+
+  lines.push("", "【账号】");
+  lines.push("· 首次给墙号发私聊消息时，系统会自动注册本校园墙的 Campux 账号");
+  lines.push("· 重置密码：重置登录密码");
+  lines.push("· 也可以登录网站投稿：https://xxyg.cuteyuchen.top");
+  lines.push("· 网页登录账号是你的 QQ 号，密码是机器人回复的密码，不是 QQ 密码。");
+
+  lines.push("", "【提示】");
+  lines.push("· 不带 # 的关键词可以在管理端的对话投稿设置里改成你们墙习惯的说法");
+  lines.push("· 稿件编号就是稿件列表里显示的编号；想再看这份说明，发送「指令」「帮助」或 help");
+  return lines;
+}
+
+export function formatPrivateHelp(stylishEnabled = false, keywords: PrivatePostKeywords = DEFAULT_PRIVATE_POST_KEYWORDS): string {
+  const trigger = keywords.start.includes("投稿") ? "投稿" : keywords.start[0] ?? "#投稿";
+  const guidance = formatPostingEntryGuidance("https://xxyg.cuteyuchen.top", trigger);
+  return `${stylishEnabled ? "📮 " : ""}${guidance}\n发送“指令”查看全部功能。`;
+}
+
+export function formatPrivateCommandHelp(stylishEnabled = false, keywords: PrivatePostKeywords = DEFAULT_PRIVATE_POST_KEYWORDS): string {
+  const menu = privateHelpLines(keywords).join("\n");
+  return stylishEnabled ? `📋 ${menu}` : menu;
 }
 
 const legacyPrivateAutoRegistrationReply = "首次私聊会自动注册 Campux 账号。\n发送 #投稿 开始投稿。\n忘记密码时，请发送 #重置密码 获取新密码。";
@@ -846,14 +1019,18 @@ const verbosePrivateHelpMarkers = [
   "如有系统使用问题，请联系 QQ 1249882361",
 ];
 
-export function formatConfiguredPrivateHelp(configured: string | null | undefined, stylishEnabled = false): string {
+export function formatConfiguredPrivateHelp(
+  configured: string | null | undefined,
+  stylishEnabled = false,
+  keywords?: PrivatePostKeywords,
+): string {
   const normalized = configured?.trim();
   if (!normalized
     || normalized === legacyPrivateAutoRegistrationReply
     || normalized === compactPrivateHelpReply
     || normalized === websiteFirstPrivateHelpReply
     || verbosePrivateHelpMarkers.every((marker) => normalized.includes(marker))) {
-    return formatPrivateHelp(stylishEnabled);
+    return formatPrivateHelp(stylishEnabled, keywords);
   }
   return normalized;
 }
@@ -899,6 +1076,33 @@ const privateReplyNoTargetStylish = [
 export function formatPrivateReplyNoTarget(stylishEnabled = false): string {
   if (!stylishEnabled) return privateReplyNoTargetDefault();
   return pick(privateReplyNoTargetStylish)();
+}
+
+// ── 意见反馈回复（站内回复 → 审核群提醒） ─────────────
+
+export function formatFeedbackUserReplyNotice(input: {
+  feedbackContent: string;
+  userNickname: string;
+  qqUin: string;
+  recentMessages: Array<{ role: "user" | "admin"; content: string }>;
+}): string {
+  const nickname = escapeCqCode(input.userNickname);
+  const feedbackContent = escapeCqCode(input.feedbackContent);
+  const lines = [
+    `【意见有新回复】${nickname}（QQ ${input.qqUin}）`,
+    `意见：${feedbackContent}`,
+    "最近对话：",
+  ];
+  const recent = input.recentMessages.slice(-5);
+  if (recent.length === 0) {
+    lines.push("（暂无对话记录）");
+  } else {
+    recent.forEach((message, index) => {
+      const who = message.role === "admin" ? "管理员" : "用户";
+      lines.push(`${index + 1}. ${who}: ${escapeCqCode(message.content)}`);
+    });
+  }
+  return lines.join("\n");
 }
 
 // ── 好友数量查询 ──────────────────────────────────────
@@ -1144,11 +1348,13 @@ function formatReviewQueueContent(text: string) {
   if (!normalized) {
     return "（无文字）";
   }
-  return normalized;
+  // 审核队列消息会直接发到 QQ 群或私聊，投稿正文里的 [CQ:...] 必须转义，
+  // 否则代码区内被放行的 CQ 码会被 OneBot 解析成真实消息段。
+  return escapeCqCode(normalized);
 }
 
 function formatReviewQueueLine(item: ReviewQueueItem, index: number, now: Date) {
-  const authorName = item.authorName || "未命名";
+  const authorName = escapeCqCode(item.authorName || "未命名");
   const imageLabel = item.imageCount > 0 ? `图 ${item.imageCount}` : "无图";
   const anonymousLabel = item.anonymous ? "匿名" : "实名";
   return `${index + 1}. #${item.displayId} 等待 ${formatReviewQueueDuration(item.createdAt, now)}｜${authorName}(${item.authorQqUin})｜${anonymousLabel}｜${imageLabel}｜${formatReviewQueueContent(item.text)}`;

@@ -7,6 +7,9 @@ CREATE TABLE "Tenant" (
     "status" TEXT NOT NULL DEFAULT 'active',
     "themeColor" TEXT NOT NULL DEFAULT '#e0574f',
     "nextPostDisplayId" INTEGER NOT NULL DEFAULT 1,
+    "nextCampaignDisplayId" INTEGER NOT NULL DEFAULT 1,
+    "nextBroadcastDisplayId" INTEGER NOT NULL DEFAULT 1,
+    "nextGraduationDisplayId" INTEGER NOT NULL DEFAULT 1,
     "readyAt" DATETIME,
     "archiveWarningAt" DATETIME,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -23,8 +26,55 @@ CREATE TABLE "User" (
     "passwordChangeRequired" BOOLEAN NOT NULL DEFAULT false,
     "autoFollowOwnPosts" BOOLEAN NOT NULL DEFAULT true,
     "isTestAccount" BOOLEAN NOT NULL DEFAULT false,
+    "mergedAt" DATETIME,
+    "mergedIntoUserId" TEXT,
+    "accountMergePromptDismissedAt" DATETIME,
     "systemRole" TEXT,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- CreateTable
+CREATE TABLE "TenantBroadcast" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "displayId" INTEGER NOT NULL,
+    "authorId" TEXT NOT NULL,
+    "content" TEXT NOT NULL,
+    "endsAt" DATETIME NOT NULL,
+    "broadcastCount" INTEGER NOT NULL DEFAULT 0,
+    "modified" BOOLEAN NOT NULL DEFAULT false,
+    "removedAt" DATETIME,
+    "removedById" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "TenantBroadcast_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "TenantBroadcast_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "TenantBroadcastVersion" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "broadcastId" TEXT NOT NULL,
+    "version" INTEGER NOT NULL,
+    "content" TEXT NOT NULL,
+    "changedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "endsAt" DATETIME NOT NULL,
+    "broadcastCount" INTEGER NOT NULL DEFAULT 0,
+    "changedById" TEXT NOT NULL,
+    CONSTRAINT "TenantBroadcastVersion_broadcastId_fkey" FOREIGN KEY ("broadcastId") REFERENCES "TenantBroadcast" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "TenantBroadcastVersion_changedById_fkey" FOREIGN KEY ("changedById") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "OAuthIdentity" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "userId" TEXT NOT NULL,
+    "provider" TEXT NOT NULL,
+    "providerUserId" TEXT NOT NULL,
+    "name" TEXT,
+    "avatar" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "OAuthIdentity_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
 -- CreateTable
@@ -36,6 +86,20 @@ CREATE TABLE "EmailVerificationCode" (
     "attempts" INTEGER NOT NULL DEFAULT 0,
     "expiresAt" DATETIME NOT NULL,
     "consumedAt" DATETIME,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- CreateTable
+CREATE TABLE "UserMerge" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "oldUserId" TEXT NOT NULL,
+    "newUserId" TEXT NOT NULL,
+    "oldQqUin" BIGINT NOT NULL,
+    "newQqUin" BIGINT NOT NULL,
+    "oldEmail" TEXT,
+    "migratedPosts" INTEGER NOT NULL DEFAULT 0,
+    "migratedMemberships" INTEGER NOT NULL DEFAULT 0,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -72,6 +136,26 @@ CREATE TABLE "TenantMembership" (
 );
 
 -- CreateTable
+CREATE TABLE "UserGraduation" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "displayId" INTEGER NOT NULL,
+    "authorId" TEXT NOT NULL,
+    "graduationYear" INTEGER NOT NULL,
+    "classYear" INTEGER NOT NULL,
+    "education" TEXT NOT NULL,
+    "destination" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'pending_approval',
+    "rejectReason" TEXT,
+    "reviewedById" TEXT,
+    "reviewedAt" DATETIME,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "UserGraduation_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "UserGraduation_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
 CREATE TABLE "TenantMetadata" (
     "id" TEXT NOT NULL PRIMARY KEY,
     "tenantId" TEXT NOT NULL,
@@ -84,7 +168,7 @@ CREATE TABLE "TenantMetadata" (
 -- CreateTable
 CREATE TABLE "OAuthClient" (
     "id" TEXT NOT NULL PRIMARY KEY,
-    "tenantId" TEXT NOT NULL,
+    "tenantId" TEXT,
     "clientId" TEXT NOT NULL,
     "clientSecretHash" TEXT,
     "name" TEXT NOT NULL,
@@ -157,13 +241,48 @@ CREATE TABLE "Post" (
     "publishImmediately" BOOLEAN NOT NULL DEFAULT false,
     "status" TEXT NOT NULL DEFAULT 'pending_approval',
     "publishSummary" TEXT,
+    "manualPublishedAt" DATETIME,
+    "manualPublishUrl" TEXT,
+    "pendingTags" TEXT,
     "recallIgnored" BOOLEAN NOT NULL DEFAULT false,
     "recallIgnoredAt" DATETIME,
     "reviewQueueReminderSentAt" DATETIME,
+    "reviewQueueReminderClaimedAt" DATETIME,
+    "reviewQueueReminderClaimToken" TEXT,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL,
     CONSTRAINT "Post_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT "Post_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "PostComment" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "attemptId" TEXT,
+    "authorUserId" TEXT NOT NULL,
+    "content" TEXT NOT NULL,
+    "replyToId" TEXT,
+    "replyToQzoneCommentId" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'visible',
+    "deletedAt" DATETIME,
+    "deletedById" TEXT,
+    "qzoneSyncState" TEXT NOT NULL DEFAULT 'none',
+    "qzoneSyncError" TEXT,
+    "qzoneSyncPhase" TEXT,
+    "qzoneSyncSubmittedContent" TEXT,
+    "qzoneSyncExcludedIds" JSONB,
+    "qzoneSyncResolvedId" TEXT,
+    "qzoneCommentId" TEXT,
+    "syncedViaAt" BOOLEAN,
+    "syncAttempts" INTEGER NOT NULL DEFAULT 0,
+    "notifiedReplyIds" JSONB,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "PostComment_postId_fkey" FOREIGN KEY ("postId") REFERENCES "Post" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "PostComment_authorUserId_fkey" FOREIGN KEY ("authorUserId") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT "PostComment_replyToId_fkey" FOREIGN KEY ("replyToId") REFERENCES "PostComment" ("id") ON DELETE SET NULL ON UPDATE CASCADE
 );
 
 -- CreateTable
@@ -229,9 +348,11 @@ CREATE TABLE "BotAccount" (
     "qqUin" BIGINT NOT NULL,
     "officialAppId" TEXT,
     "officialAppSecret" JSONB,
+    "personalQqToken" JSONB,
     "displayName" TEXT NOT NULL,
     "enabled" BOOLEAN NOT NULL DEFAULT true,
     "reviewGroupId" TEXT,
+    "privateForwardGroupId" TEXT,
     "reviewNotificationEnabled" BOOLEAN NOT NULL DEFAULT false,
     "reviewQueueAutoReminderEnabled" BOOLEAN NOT NULL DEFAULT false,
     "reviewQueueReminderThresholdHours" INTEGER NOT NULL DEFAULT 6,
@@ -365,6 +486,22 @@ CREATE TABLE "PublishTarget" (
 );
 
 -- CreateTable
+CREATE TABLE "TenantPublishQuotaReservation" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "periodType" TEXT NOT NULL,
+    "periodStart" DATETIME NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'reserved',
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "TenantPublishQuotaReservation_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "TenantPublishQuotaReservation_tenantId_postId_fkey" FOREIGN KEY ("tenantId", "postId") REFERENCES "Post" ("tenantId", "id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "TenantPublishQuotaReservation_periodType_check" CHECK ("periodType" IN ('hourly', 'daily')),
+    CONSTRAINT "TenantPublishQuotaReservation_status_check" CHECK ("status" IN ('reserved', 'consumed', 'released'))
+);
+
+-- CreateTable
 CREATE TABLE "PublishAttempt" (
     "id" TEXT NOT NULL PRIMARY KEY,
     "tenantId" TEXT NOT NULL,
@@ -460,6 +597,57 @@ CREATE TABLE "AuditLog" (
 );
 
 -- CreateTable
+CREATE TABLE "Campaign" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "displayId" INTEGER NOT NULL,
+    "authorId" TEXT NOT NULL,
+    "title" TEXT NOT NULL,
+    "coverAttachment" JSONB,
+    "anonymous" BOOLEAN NOT NULL DEFAULT false,
+    "votesPerPerson" INTEGER NOT NULL DEFAULT 1,
+    "allowStackOnOption" BOOLEAN NOT NULL DEFAULT false,
+    "showVoterDetails" BOOLEAN NOT NULL DEFAULT true,
+    "durationHours" INTEGER NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'pending_approval',
+    "adminOnly" BOOLEAN NOT NULL DEFAULT false,
+    "rejectReason" TEXT,
+    "startsAt" DATETIME,
+    "endsAt" DATETIME,
+    "takenDownAt" DATETIME,
+    "takenDownById" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "Campaign_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "Campaign_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "CampaignOption" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "campaignId" TEXT,
+    "sortOrder" INTEGER NOT NULL DEFAULT 0,
+    "label" TEXT NOT NULL,
+    "imageAttachment" JSONB,
+    "voteTotal" INTEGER NOT NULL DEFAULT 0,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "CampaignOption_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "Campaign" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "CampaignVote" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "campaignId" TEXT NOT NULL,
+    "optionId" TEXT NOT NULL,
+    "voterId" TEXT NOT NULL,
+    "count" INTEGER NOT NULL,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "CampaignVote_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "Campaign" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "CampaignVote_optionId_fkey" FOREIGN KEY ("optionId") REFERENCES "CampaignOption" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "CampaignVote_voterId_fkey" FOREIGN KEY ("voterId") REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
 CREATE TABLE "TenantAiSettings" (
     "id" TEXT NOT NULL PRIMARY KEY,
     "tenantId" TEXT NOT NULL,
@@ -477,6 +665,175 @@ CREATE TABLE "TenantAiSettings" (
     CONSTRAINT "TenantAiSettings_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
+-- CreateTable
+CREATE TABLE "SchoolEntity" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "type" TEXT NOT NULL,
+    "name" TEXT NOT NULL,
+    "aliases" JSONB NOT NULL DEFAULT '[]',
+    "confidence" REAL NOT NULL DEFAULT 1,
+    "sensitivity" TEXT NOT NULL DEFAULT 'normal',
+    "source" TEXT NOT NULL DEFAULT 'admin',
+    "evidence" JSONB NOT NULL DEFAULT '[]',
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "SchoolEntity_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "SchoolEntityAlias" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "entityId" TEXT NOT NULL,
+    "value" TEXT NOT NULL,
+    "normalized" TEXT NOT NULL,
+    CONSTRAINT "SchoolEntityAlias_tenantId_entityId_fkey" FOREIGN KEY ("tenantId", "entityId") REFERENCES "SchoolEntity" ("tenantId", "id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "SchoolRelation" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "subject" TEXT NOT NULL,
+    "predicate" TEXT NOT NULL,
+    "object" TEXT NOT NULL,
+    "evidence" TEXT NOT NULL,
+    "sourcePostId" TEXT NOT NULL,
+    "approved" BOOLEAN NOT NULL DEFAULT false,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "SchoolRelation_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "SchoolRelation_sourcePostId_tenantId_fkey" FOREIGN KEY ("sourcePostId", "tenantId") REFERENCES "Post" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "SchoolRelationExtractionCursor" (
+    "tenantId" TEXT NOT NULL PRIMARY KEY,
+    "postId" TEXT,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "SchoolRelationExtractionCursor_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "SchoolRelationExtraction" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "contentHash" TEXT NOT NULL,
+    "status" TEXT NOT NULL,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "attemptedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "SchoolRelationExtraction_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "SchoolRelationExtraction_postId_tenantId_fkey" FOREIGN KEY ("postId", "tenantId") REFERENCES "Post" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "SchoolModelSnapshot" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "version" INTEGER NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'active',
+    "summary" TEXT NOT NULL,
+    "entities" JSONB NOT NULL,
+    "riskMemory" JSONB NOT NULL DEFAULT '{}',
+    "rules" JSONB NOT NULL,
+    "metrics" JSONB NOT NULL DEFAULT '{}',
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "SchoolModelSnapshot_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "PostAiAnalysis" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "modelSnapshotId" TEXT,
+    "mode" TEXT NOT NULL DEFAULT 'assist',
+    "version" INTEGER NOT NULL DEFAULT 1,
+    "provider" TEXT NOT NULL,
+    "model" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'pending',
+    "riskLevel" TEXT,
+    "confidence" REAL,
+    "categories" JSONB NOT NULL DEFAULT '[]',
+    "sensitiveFindings" JSONB NOT NULL DEFAULT '[]',
+    "suggestedAction" TEXT,
+    "reasons" JSONB NOT NULL DEFAULT '[]',
+    "rewrittenText" TEXT,
+    "maskedText" TEXT,
+    "rejectionReason" TEXT,
+    "autoDecision" TEXT,
+    "autoDecisionReason" TEXT,
+    "autoDecisionAt" DATETIME,
+    "autoDecisionExecuteAfter" DATETIME,
+    "autoDecisionCancelledAt" DATETIME,
+    "autoDecisionExecutingAt" DATETIME,
+    "autoDecisionLeaseAt" DATETIME,
+    "error" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "PostAiAnalysis_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "PostAiAnalysis_postId_tenantId_fkey" FOREIGN KEY ("postId", "tenantId") REFERENCES "Post" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "PostAiAnalysis_modelSnapshotId_tenantId_fkey" FOREIGN KEY ("modelSnapshotId", "tenantId") REFERENCES "SchoolModelSnapshot" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "AiFeedback" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "analysisId" TEXT NOT NULL,
+    "reviewerId" TEXT,
+    "aiAction" TEXT,
+    "humanAction" TEXT NOT NULL,
+    "humanComment" TEXT,
+    "matched" BOOLEAN NOT NULL,
+    "categories" JSONB NOT NULL DEFAULT '[]',
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "AiFeedback_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "AiFeedback_postId_tenantId_fkey" FOREIGN KEY ("postId", "tenantId") REFERENCES "Post" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "AiFeedback_analysisId_tenantId_fkey" FOREIGN KEY ("analysisId", "tenantId") REFERENCES "PostAiAnalysis" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "AiFeedback_reviewerId_fkey" FOREIGN KEY ("reviewerId") REFERENCES "User" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "TenantFeedback" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "authorId" TEXT NOT NULL,
+    "content" TEXT NOT NULL,
+    "groupMessageId" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "TenantFeedback_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "TenantFeedback_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "TenantFeedbackMessage" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "feedbackId" TEXT NOT NULL,
+    "tenantId" TEXT NOT NULL,
+    "role" TEXT NOT NULL,
+    "authorId" TEXT,
+    "authorLabel" TEXT,
+    "content" TEXT NOT NULL,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "TenantFeedbackMessage_feedbackId_fkey" FOREIGN KEY ("feedbackId") REFERENCES "TenantFeedback" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "PlatformFeedback" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "authorId" TEXT NOT NULL,
+    "content" TEXT NOT NULL,
+    "notifiedAt" DATETIME,
+    "notifyError" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "PlatformFeedback_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "PlatformFeedback_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
 -- CreateIndex
 CREATE UNIQUE INDEX "Tenant_slug_key" ON "Tenant"("slug");
 
@@ -490,10 +847,40 @@ CREATE UNIQUE INDEX "User_qqUin_key" ON "User"("qqUin");
 CREATE UNIQUE INDEX "User_email_key" ON "User"("email");
 
 -- CreateIndex
+CREATE INDEX "TenantBroadcast_tenantId_endsAt_idx" ON "TenantBroadcast"("tenantId", "endsAt");
+
+-- CreateIndex
+CREATE INDEX "TenantBroadcast_tenantId_authorId_idx" ON "TenantBroadcast"("tenantId", "authorId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "TenantBroadcast_tenantId_displayId_key" ON "TenantBroadcast"("tenantId", "displayId");
+
+-- CreateIndex
+CREATE INDEX "TenantBroadcastVersion_broadcastId_idx" ON "TenantBroadcastVersion"("broadcastId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "TenantBroadcastVersion_broadcastId_version_key" ON "TenantBroadcastVersion"("broadcastId", "version");
+
+-- CreateIndex
+CREATE INDEX "OAuthIdentity_userId_idx" ON "OAuthIdentity"("userId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "OAuthIdentity_provider_providerUserId_key" ON "OAuthIdentity"("provider", "providerUserId");
+
+-- CreateIndex
 CREATE INDEX "EmailVerificationCode_email_purpose_createdAt_idx" ON "EmailVerificationCode"("email", "purpose", "createdAt");
 
 -- CreateIndex
 CREATE INDEX "EmailVerificationCode_expiresAt_idx" ON "EmailVerificationCode"("expiresAt");
+
+-- CreateIndex
+CREATE INDEX "UserMerge_tenantId_createdAt_idx" ON "UserMerge"("tenantId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "UserMerge_oldUserId_idx" ON "UserMerge"("oldUserId");
+
+-- CreateIndex
+CREATE INDEX "UserMerge_newUserId_idx" ON "UserMerge"("newUserId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "AccountSession_tokenHash_key" ON "AccountSession"("tokenHash");
@@ -509,6 +896,24 @@ CREATE INDEX "TenantMembership_userId_idx" ON "TenantMembership"("userId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "TenantMembership_tenantId_userId_key" ON "TenantMembership"("tenantId", "userId");
+
+-- CreateIndex
+CREATE INDEX "UserGraduation_tenantId_status_idx" ON "UserGraduation"("tenantId", "status");
+
+-- CreateIndex
+CREATE INDEX "UserGraduation_tenantId_graduationYear_idx" ON "UserGraduation"("tenantId", "graduationYear");
+
+-- CreateIndex
+CREATE INDEX "UserGraduation_tenantId_classYear_idx" ON "UserGraduation"("tenantId", "classYear");
+
+-- CreateIndex
+CREATE INDEX "UserGraduation_tenantId_destination_idx" ON "UserGraduation"("tenantId", "destination");
+
+-- CreateIndex
+CREATE INDEX "UserGraduation_tenantId_authorId_idx" ON "UserGraduation"("tenantId", "authorId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "UserGraduation_tenantId_displayId_key" ON "UserGraduation"("tenantId", "displayId");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "TenantMetadata_tenantId_key_key" ON "TenantMetadata"("tenantId", "key");
@@ -553,7 +958,22 @@ CREATE INDEX "Post_tenantId_status_reviewQueueReminderSentAt_idx" ON "Post"("ten
 CREATE UNIQUE INDEX "Post_tenantId_displayId_key" ON "Post"("tenantId", "displayId");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "Post_tenantId_id_key" ON "Post"("tenantId", "id");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "Post_tenantId_legacyDisplayId_key" ON "Post"("tenantId", "legacyDisplayId");
+
+-- CreateIndex
+CREATE INDEX "PostComment_tenantId_attemptId_createdAt_idx" ON "PostComment"("tenantId", "attemptId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "PostComment_postId_attemptId_createdAt_idx" ON "PostComment"("postId", "attemptId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "PostComment_attemptId_qzoneCommentId_idx" ON "PostComment"("attemptId", "qzoneCommentId");
+
+-- CreateIndex
+CREATE INDEX "PostComment_qzoneSyncState_idx" ON "PostComment"("qzoneSyncState");
 
 -- CreateIndex
 CREATE INDEX "PostTag_tenantId_status_updatedAt_idx" ON "PostTag"("tenantId", "status", "updatedAt");
@@ -637,6 +1057,12 @@ CREATE UNIQUE INDEX "BotFriendSnapshot_botAccountId_date_key" ON "BotFriendSnaps
 CREATE INDEX "PublishTarget_tenantId_enabled_idx" ON "PublishTarget"("tenantId", "enabled");
 
 -- CreateIndex
+CREATE INDEX "TenantPublishQuotaReservation_tenantId_periodType_periodStart_status_idx" ON "TenantPublishQuotaReservation"("tenantId", "periodType", "periodStart", "status");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "TenantPublishQuotaReservation_tenantId_postId_periodType_periodStart_key" ON "TenantPublishQuotaReservation"("tenantId", "postId", "periodType", "periodStart");
+
+-- CreateIndex
 CREATE INDEX "PublishAttempt_tenantId_status_nextRunAt_idx" ON "PublishAttempt"("tenantId", "status", "nextRunAt");
 
 -- CreateIndex
@@ -688,5 +1114,116 @@ CREATE INDEX "AuditLog_actorId_createdAt_idx" ON "AuditLog"("actorId", "createdA
 CREATE INDEX "AuditLog_action_createdAt_idx" ON "AuditLog"("action", "createdAt");
 
 -- CreateIndex
+CREATE INDEX "Campaign_tenantId_status_endsAt_idx" ON "Campaign"("tenantId", "status", "endsAt");
+
+-- CreateIndex
+CREATE INDEX "Campaign_tenantId_authorId_status_idx" ON "Campaign"("tenantId", "authorId", "status");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Campaign_tenantId_displayId_key" ON "Campaign"("tenantId", "displayId");
+
+-- CreateIndex
+CREATE INDEX "CampaignOption_campaignId_idx" ON "CampaignOption"("campaignId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "CampaignOption_campaignId_sortOrder_key" ON "CampaignOption"("campaignId", "sortOrder");
+
+-- CreateIndex
+CREATE INDEX "CampaignVote_campaignId_voterId_idx" ON "CampaignVote"("campaignId", "voterId");
+
+-- CreateIndex
+CREATE INDEX "CampaignVote_optionId_idx" ON "CampaignVote"("optionId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "CampaignVote_campaignId_voterId_optionId_key" ON "CampaignVote"("campaignId", "voterId", "optionId");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "TenantAiSettings_tenantId_key" ON "TenantAiSettings"("tenantId");
+
+-- CreateIndex
+CREATE INDEX "SchoolEntity_tenantId_type_sensitivity_idx" ON "SchoolEntity"("tenantId", "type", "sensitivity");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolEntity_tenantId_type_name_key" ON "SchoolEntity"("tenantId", "type", "name");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolEntity_tenantId_id_key" ON "SchoolEntity"("tenantId", "id");
+
+-- CreateIndex
+CREATE INDEX "SchoolEntityAlias_tenantId_normalized_idx" ON "SchoolEntityAlias"("tenantId", "normalized");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolEntityAlias_tenantId_entityId_normalized_key" ON "SchoolEntityAlias"("tenantId", "entityId", "normalized");
+
+-- CreateIndex
+CREATE INDEX "SchoolRelation_tenantId_approved_createdAt_idx" ON "SchoolRelation"("tenantId", "approved", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "SchoolRelation_tenantId_sourcePostId_idx" ON "SchoolRelation"("tenantId", "sourcePostId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolRelation_tenantId_subject_predicate_object_sourcePostId_key" ON "SchoolRelation"("tenantId", "subject", "predicate", "object", "sourcePostId");
+
+-- CreateIndex
+CREATE INDEX "SchoolRelationExtraction_tenantId_status_attemptedAt_idx" ON "SchoolRelationExtraction"("tenantId", "status", "attemptedAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolRelationExtraction_tenantId_postId_contentHash_key" ON "SchoolRelationExtraction"("tenantId", "postId", "contentHash");
+
+-- CreateIndex
+CREATE INDEX "SchoolModelSnapshot_tenantId_status_createdAt_idx" ON "SchoolModelSnapshot"("tenantId", "status", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "SchoolModelSnapshot_tenantId_createdAt_idx" ON "SchoolModelSnapshot"("tenantId", "createdAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolModelSnapshot_tenantId_version_key" ON "SchoolModelSnapshot"("tenantId", "version");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolModelSnapshot_tenantId_id_key" ON "SchoolModelSnapshot"("tenantId", "id");
+
+-- CreateIndex
+CREATE INDEX "PostAiAnalysis_tenantId_status_createdAt_idx" ON "PostAiAnalysis"("tenantId", "status", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "PostAiAnalysis_tenantId_autoDecision_autoDecisionExecuteAfter_idx" ON "PostAiAnalysis"("tenantId", "autoDecision", "autoDecisionExecuteAfter");
+
+-- CreateIndex
+CREATE INDEX "PostAiAnalysis_tenantId_postId_createdAt_idx" ON "PostAiAnalysis"("tenantId", "postId", "createdAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "PostAiAnalysis_postId_tenantId_version_key" ON "PostAiAnalysis"("postId", "tenantId", "version");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "PostAiAnalysis_tenantId_id_key" ON "PostAiAnalysis"("tenantId", "id");
+
+-- CreateIndex
+CREATE INDEX "AiFeedback_tenantId_createdAt_idx" ON "AiFeedback"("tenantId", "createdAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "AiFeedback_analysisId_key" ON "AiFeedback"("analysisId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "AiFeedback_tenantId_id_key" ON "AiFeedback"("tenantId", "id");
+
+-- CreateIndex
+CREATE INDEX "TenantFeedback_tenantId_createdAt_idx" ON "TenantFeedback"("tenantId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "TenantFeedback_tenantId_authorId_createdAt_idx" ON "TenantFeedback"("tenantId", "authorId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "TenantFeedback_tenantId_groupMessageId_idx" ON "TenantFeedback"("tenantId", "groupMessageId");
+
+-- CreateIndex
+CREATE INDEX "TenantFeedbackMessage_feedbackId_createdAt_idx" ON "TenantFeedbackMessage"("feedbackId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "TenantFeedbackMessage_tenantId_createdAt_idx" ON "TenantFeedbackMessage"("tenantId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "PlatformFeedback_createdAt_idx" ON "PlatformFeedback"("createdAt");
+
+-- CreateIndex
+CREATE INDEX "PlatformFeedback_tenantId_createdAt_idx" ON "PlatformFeedback"("tenantId", "createdAt");
 

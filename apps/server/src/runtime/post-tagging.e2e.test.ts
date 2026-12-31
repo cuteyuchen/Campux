@@ -46,6 +46,7 @@ beforeAll(async () => {
         tenantId,
         authorId: userId,
         displayId: i + 1,
+        status: "published",
         text: `考研备考 第${i + 1}条`,
       },
     });
@@ -124,7 +125,6 @@ maybeDescribe("applyTagAgentPlan e2e", () => {
   });
 
   test("assign: tags recent posts with existing taxonomy", async () => {
-    // postIds[2] has no assignment yet after create test removed it from knowledge
     const plan = {
       create: [],
       merge: [],
@@ -135,8 +135,7 @@ maybeDescribe("applyTagAgentPlan e2e", () => {
     };
     const result = await applyTagAgentPlan(tenantId, plan, postIds, logger);
     const assignedSet = new Set(result.assigned.flatMap((a) => a.postIds));
-    // Both posts should appear in assigned (or already had the tag — count >= 0)
-    expect(assignedSet.size).toBeGreaterThanOrEqual(0);
+    expect(assignedSet).toEqual(new Set(plan.assign.map((item) => item.postId)));
     // No errors, result shape is correct
     expect(Array.isArray(result.created)).toBe(true);
     expect(Array.isArray(result.merged)).toBe(true);

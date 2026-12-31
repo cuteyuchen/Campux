@@ -1,6 +1,6 @@
 import { DEFAULT_IMAGE_MAX_SIZE_MB } from "@campux/domain";
 import type { LucideIcon } from "lucide-react";
-import { BarChart3Icon, ClipboardListIcon, HomeIcon, ShieldCheckIcon, WrenchIcon } from "lucide-react";
+import { BarChart3Icon, ClipboardListIcon, HomeIcon, ShieldCheckIcon, SparklesIcon, WrenchIcon } from "lucide-react";
 import type { MainTab, TenantMetadata, TenantRole } from "@/types/app";
 
 export type NavItem = {
@@ -22,6 +22,7 @@ export const defaultMetadata: TenantMetadata = {
     "图片最多 9 张，单张大小以当前墙面设置为准；审核通过后会同步到本校启用的墙号。",
   ],
   pendingPostLimit: 1,
+  publishRateLimits: { hourly: 0, daily: 0 },
   services: [
     { title: "修改名称", description: "更新投稿时使用的显示名" },
     { title: "修改密码", description: "保护你的校园墙账号" },
@@ -35,7 +36,6 @@ export const defaultMetadata: TenantMetadata = {
   },
   imageMaxSizeMb: DEFAULT_IMAGE_MAX_SIZE_MB,
   botStylishMessagesEnabled: false,
-  botPrivatePostStylishEnabled: false,
   publishMode: "single",
   publishAccumulate: {
     minImages: 6,
@@ -47,24 +47,51 @@ export const defaultMetadata: TenantMetadata = {
   enableMarkdownRender: false,
   enableFontSelection: false,
   enableAnonymousAvatarSelection: false,
+  followedPostCommentNotifyEnabled: true,
+  enableCommentManagement: false,
+  allowUserDeleteOwnPostComments: false,
+  enableWebComments: false,
+  enableCommentQzoneSync: false,
+  availableFonts: [],
+  availableBgColors: [],
+  availableTextColors: [],
+  availableAvatars: [],
+  enableCampaigns: false,
+  allowAnonymousCampaign: false,
+  maxActiveCampaignsPerUser: 0,
+  maxCampaignOptions: 30,
+  enableAggregateLogin: false,
+  enableBroadcast: false,
+  broadcastQuickPresets: [],
+  enableFeedback: false,
+  enableBotAlert: false,
+  enableGraduation: false,
+  enableTodayInHistory: false,
+  enableHeatBoard: false,
+  heatBoardMaxTagCount: 5,
+  enableLingling: false,
+  enableGuestSubmission: false,
 };
 
 export const navItems = [
   { value: "post", label: "投稿", emoji: "📝", icon: HomeIcon, minRole: "submitter" },
   { value: "posts", label: "稿件", emoji: "🌏", icon: ClipboardListIcon, minRole: "submitter" },
   { value: "services", label: "服务", emoji: "🛠", icon: WrenchIcon, minRole: "submitter" },
+  { value: "ai", label: "AI 图谱", emoji: "AI", icon: SparklesIcon, minRole: "admin", badge: "实验" },
   { value: "admin", label: "管理", emoji: "🔐", icon: ShieldCheckIcon, minRole: "admin" },
   { value: "stats", label: "统计", emoji: "📊", icon: BarChart3Icon, minRole: "reviewer" },
 ] satisfies NavItem[];
 
 const roleRank: Record<TenantRole, number> = {
   submitter: 1,
-  reviewer: 2,
-  admin: 3,
+  broadcaster: 2,
+  reviewer: 3,
+  admin: 4,
 };
 
 export const roleLabels: Record<TenantRole, string> = {
   submitter: "用户",
+  broadcaster: "广播员",
   reviewer: "审核员",
   admin: "管理员",
 };

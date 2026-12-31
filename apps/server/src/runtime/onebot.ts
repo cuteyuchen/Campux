@@ -1,19 +1,25 @@
 import { Buffer } from "node:buffer";
 import type { FastifyBaseLogger } from "fastify";
 import type { CampuxConfig } from "@campux/config";
+import { AUTO_MODERATION_ACTION_LABELS, POST_REVIEW_ACTION_LABELS, POST_REVIEW_ANALYSIS_STATUS_LABELS, POST_REVIEW_RISK_LABELS, localizePostReviewTerm } from "@campux/domain";
 import type { EventBus, PluginRegistry, PostValidationResult } from "@campux/plugin";
-import { getStorageDriver, setQZoneEmotionPrivate } from "@campux/integrations";
-import { Prisma, TransactionIsolationLevel, isPrismaKnownRequestError } from "@campux/db";
+import { getStorageDriver, QZoneRecallError, setQZoneEmotionPrivate } from "@campux/integrations";
+import { Prisma, TransactionIsolationLevel, hashPassword, isTransactionSerializationFailure } from "@campux/db";
 import {
   BotWorkflowError,
+  OneBotActionTimeoutError,
+  OneBotConnectionUnavailableError,
   approveAllPendingPostsViaBot,
   findEnabledBot,
+  generateBotPassword,
   qzoneCookieDomain,
   publishTextDirectViaBot,
   refreshQZoneCookiesForBot,
   refreshQZoneCookiesViaBot,
   registerUserViaBot,
   requireBotTenantRole,
+  reviewCampaignViaBot,
+  reviewGraduationViaBot,
   reviewPostViaBot,
   resetPasswordViaBot,
 } from "../lib/bot-workflows";
@@ -24,12 +30,54 @@ import { compressImageBuffer, deleteAttachmentObjects, uploadAttachmentBytes, ty
 import { findActiveBan, hasTenantRole } from "../lib/auth";
 import { buildCampuxLoginUrl } from "../lib/campux-login-url";
 import { prisma } from "../lib/prisma";
-import { executePostRecall, PostRecallExecutionError, PostRecallNotSupportedError } from "../lib/post-recall";
-import { countOneBotPostableImages, extractOneBotImageSegments, extractOneBotMessageSegments, extractOneBotPlainText, isPrivatePostCancelText, isPrivatePostEditText, isPrivatePostFinishText, isPrivatePostUndoText, parsePrivatePostConfirmText, parsePrivatePostManagementCommand, parsePrivatePostModeText, parsePrivatePostPublishModeText, parsePrivatePostStartModeText, parsePrivatePostStartText, resolvePrivatePostSubmissionText, shouldAutoRegisterPrivateMessage, type OneBotMessageSegment } from "../lib/private-posting";
+import {
+  DEFAULT_PRIVATE_POST_KEYWORDS,
+  countOneBotPostableImages,
+  extractOneBotImageSegments,
+  extractOneBotMessageSegments,
+  extractOneBotPlainText,
+  findPrivatePostKeywordMatch,
+  isPrivatePostCancelText,
+  isPrivatePostEditText,
+  isPrivatePostFinishText,
+  isPrivatePostUndoText,
+  matchPrivatePostKeywords,
+  normalizePrivatePostKeywords,
+  parsePostRecallOrCancelCommand,
+  parsePrivatePostConfirmText,
+  parsePrivatePostManagementCommand,
+  parsePrivatePostModeText,
+  parsePrivatePostPublishModeText,
+  parsePrivatePostStartModeText,
+  parsePrivatePostStartText,
+  resolvePrivatePostSubmissionText,
+  shouldAutoRegisterPrivateMessage,
+  type OneBotMessageSegment,
+  type PrivatePostKeywordName,
+  type PrivatePostKeywords,
+} from "../lib/private-posting";
 import { analyzePrivatePostSemantics, type PrivatePostSemanticResult } from "../lib/private-posting-ai";
-import { readTenantImageCompression, readTenantPendingPostLimit, readTenantBotStylishMessagesEnabled, readTenantBotPrivatePostStylishEnabled, readTenantPublishMode } from "../lib/tenant-metadata";
+import { assessPostForReview, parsePostReviewAnalysisRecord, type PostReviewAssessment } from "./post-review";
+import { readTenantImageCompression, readTenantPendingPostLimit } from "../lib/tenant-metadata";
+import { readTenantPluginConfig } from "../lib/tenant-plugin-config";
 import { isTenantRuntimeActive, tenantRuntimeRelationFilter } from "../lib/tenant-runtime";
+import {
+  BOT_OFFLINE_ALERT_GRACE_MS,
+  formatBotOfflineDuration,
+  shouldCancelBotOfflineAlert,
+  shouldSendBotOfflineAlert,
+  type BotAlertRule,
+} from "../lib/bot-alert-rules";
 import { lockActiveTenantRuntime, runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
+import { parseReviewNotification, readQuotedReplyPayload, type QuotedReplyPayload } from "./review-reply-resolve";
+import {
+  findForwardMessageId,
+  parsePrivateForwardHeader,
+  readForwardNodeIdentity,
+  readForwardNodes,
+  readMessageSenderQq,
+  readSegmentText,
+} from "../lib/private-forward-resolve";
 import {
   buildImageSourceSizeErrorMessage,
   imageStorageHardMaxBytes,
@@ -48,9 +96,12 @@ import {
 import { readTenantAiSettings } from "./ai-settings";
 import type { RuntimeQueue } from "./queue";
 import { checkAndUpdateQZoneSession, evaluateQZoneSessionHealth, markQZoneSessionInvalidForBot } from "../lib/qzone-cookies";
-import { QZoneProtocolAutoRefreshCooldownError, qzoneProtocolAutoRefreshFailureCooldownMs } from "../lib/qzone-auto-refresh";
+import { executePostRecall, PostRecallExecutionError, PostRecallNoRecordError, PostRecallNotSupportedError } from "../lib/post-recall";
+import { isQZoneProtocolAutoRefreshTransientError, QZoneProtocolAutoRefreshCooldownError, QZoneProtocolAutoRefreshTransientError, qzoneProtocolAutoRefreshFailureCooldownMs } from "../lib/qzone-auto-refresh";
 import { pollQZoneQrLogin, startQZoneQrLogin } from "../lib/qzone-login";
-import { requeuePublishFanout, resumePublishAttemptsWaitingForCookies } from "./publishing";
+import { enqueuePublishFanout, requeuePublishFanout, resumePublishAttemptsWaitingForCookies } from "./publishing";
+import { addApprovedPostToBatch } from "./publish-batching";
+import { readTenantPublishMode } from "../lib/tenant-metadata";
 import { selectReviewNotificationBot } from "./notification-routing";
 import {
   BotMessageInboxConsumer,
@@ -83,10 +134,13 @@ import {
   formatPublishSuccessWithTarget,
   formatPublishFailed,
   publishFailedLoginHint,
+  formatPublishRetryScheduled,
   formatPublishWaiting,
   publishWaitingResumeHint,
   formatCookiesAutoRefreshed,
   formatCookiesRefreshed,
+  formatCookiesRefreshedInvalid,
+  formatCookiesRefreshedUnverified,
   formatSubmissionSuccess,
   formatRegisterAlready,
   formatFirstPrivateMessageRegistrationNotice,
@@ -109,7 +163,10 @@ import {
   formatPrivatePostDraftPrompt,
   formatPrivatePostContinuePrompt,
   formatPrivatePostBodyStart,
+  formatPrivatePostDraftStarted,
   formatPrivatePostAppendAck,
+  formatPrivatePostConfirmAppendAck,
+  formatPrivatePostModeSelected,
   formatPrivatePostConfirmPrompt,
   formatPrivatePostCancelled,
   formatPendingPostLimitBlocked,
@@ -135,7 +192,7 @@ import {
   escapeCqCode,
 } from "../lib/bot-messages";
 import { buildFriendRequestAutoApprovePlan, buildSetFriendAddRequestParams, type OneBotRequestEvent } from "./onebot-friend-requests";
-import { collectOverdueReviewReminders, listPendingReviewQueue, reviewQueueReminderIntervalMs } from "./review-queue";
+import { collectOverdueReviewReminders, commitReviewQueueReminderSent, listPendingReviewQueue, releaseReviewQueueReminderClaim, reviewQueueReminderIntervalMs } from "./review-queue";
 import { PrivateRegistrationCoordinator } from "./private-registration";
 import {
   TenantInteractionGenerationFence,
@@ -233,6 +290,17 @@ type PrivatePostPendingMode = {
 };
 
 type PrivatePostPendingConfirm = PrivatePostDraft;
+type ReviewPublishModeSelection = {
+  tenantId: string;
+  botQqUin: string;
+  operatorQqUin: string;
+  groupId: string;
+  text: string;
+  attachments: PostAttachment[];
+  uploadedKeys: string[];
+  stylishEnabled: boolean;
+  createdAt: number;
+};
 
 type PrivateForwardEntry = {
   time: number;
@@ -247,11 +315,13 @@ type PrivateForwardBuffer = {
   userNickname: string;
   messages: PrivateForwardEntry[];
   timer: Timer | null;
+  /** 转发失败后的重试次数，超过上限才放弃并记 error 日志。 */
+  attempts?: number;
 };
 
 type PrivatePostAggregateBuffer = {
   tenantId: string;
-  bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null; reviewGroupId: string | null; userMessageReply: string | null; userMessageReplyCooldownSeconds: number };
+  bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null; reviewGroupId: string | null; privateForwardGroupId?: string | null; userMessageReply: string | null; userMessageReplyCooldownSeconds: number };
   botQqUin: string;
   userQqUin: string;
   userNickname: string;
@@ -292,23 +362,258 @@ type OneBotMessageEvent = {
 
 const PERMANENT_BAN_ENDS_AT = new Date("9999-12-31T23:59:59.999Z");
 
-const reviewHelp = [
-  "审核命令：",
-  "#通过 <稿件id>",
-  "#全部通过",
-  "#审核队列",
-  "#拒绝 <理由> <稿件id>",
-  "#重发 <稿件id>",
-  "#回复 <内容> （引用转发私信后使用）",
-  "#发布 <内容> （可附带图片，文字+图片一起发布到空间）",
-  "#撤回 [tid] （回复 #发布 成功消息可撤回刚发布的说说）",
-  "#封禁 <QQ号> <理由> 或 ban <QQ号> <理由>（再次操作会更新封禁）",
-  "#解封 <QQ号> 或 unban <QQ号>",
-  "#好友数",
-  "#登录 或 #刷新qzone cookies",
-  "#扫码登录",
-  "带命令前缀时可直接发送；省略 #、＃ 或 / 时请先 @ 机器人。",
-].join("\n");
+/** 用户私聊消息的转发目标群；留空（NULL/空串）表示不转发。 */
+export function resolvePrivateForwardGroupId(bot: { privateForwardGroupId?: string | null }): string | null {
+  const target = bot.privateForwardGroupId?.trim();
+  return target ? target : null;
+}
+
+export function buildAiReviewForwardNodes(displayId: number, review: NonNullable<ReturnType<typeof parsePostReviewAnalysisRecord>>): Array<{ type: "node"; data: { name: string; nickname: string; uin: string; user_id: string; qq: string; content: OneBotMessageSegment[] } }> {
+  const statusLabel = POST_REVIEW_ANALYSIS_STATUS_LABELS[review.status];
+  const lines = [`AI 辅助审核 #${displayId}（${review.mode === "assist" ? "仅供参考" : review.mode === "shadow" ? "影子模式 · 仅供对比" : "自动审核"}；不替代人工判断）`, `分析状态：${statusLabel}`];
+  if (review.status === "completed" && review.assessment) {
+    const a = review.assessment;
+    lines.push(
+      `风险：${POST_REVIEW_RISK_LABELS[a.riskLevel] ?? a.riskLevel}`,
+      `建议：${POST_REVIEW_ACTION_LABELS[a.suggestedAction] ?? a.suggestedAction}`,
+      `置信度：${Math.round(a.confidence * 100)}%`,
+      `类别：${a.categories.map(localizePostReviewTerm).join("、") || "无"}`,
+      `理由：${a.reasons.join("；")}`,
+    );
+    for (const finding of a.sensitiveFindings) lines.push(`发现：${localizePostReviewTerm(finding.type)} — 相关细节已隐藏，请在受控审核界面查看`);
+    if (a.rejectionReason) lines.push(`拒绝理由建议：${a.rejectionReason}`);
+  } else lines.push("AI 未能完成分析，请人工审核，不要据此推断稿件安全或违规。");
+  if (review.mode === "auto") {
+    const autoDecisionLabel = review.autoDecision && Object.hasOwn(AUTO_MODERATION_ACTION_LABELS, review.autoDecision)
+      ? AUTO_MODERATION_ACTION_LABELS[review.autoDecision as keyof typeof AUTO_MODERATION_ACTION_LABELS]
+      : "转人工审核";
+    lines.push(`自动决定：${autoDecisionLabel}`, `决定说明：${review.autoDecisionReason ?? "请以人工审核为准"}`);
+  }
+  const text = lines.join("\n");
+  return [{ type: "node", data: { name: "Campux AI 审核助手", nickname: "Campux AI 审核助手", uin: "0", user_id: "0", qq: "0", content: [{ type: "text", data: { text } }] } }];
+}
+
+/**
+ * 构造合并转发的消息节点。发送者身份三套字段全带：NapCat/SnowLuma 读
+ * user_id/qq/nickname，go-cqhttp/Lagrange 读 uin/name。只给 uin/name 时
+ * 协议端取不到昵称，整条聊天记录会退化成墙号自己发的（用户看到的「转发给自己」）。
+ */
+export function buildForwardNodes(
+  user: { qqUin: string; nickname: string },
+  entries: PrivateForwardEntry[],
+  options: { degradeUnsupported?: boolean } = {},
+) {
+  return entries.map((entry) => {
+    const rawSegments = entry.segments.length > 0
+      ? entry.segments
+      : [{ type: "text", data: { text: entry.text } }];
+    return {
+      type: "node" as const,
+      data: {
+        name: user.nickname,
+        nickname: user.nickname,
+        uin: user.qqUin,
+        user_id: user.qqUin,
+        qq: user.qqUin,
+        // time 在各端类型不一致（OneBot 规范是数字、NapCat 声明字符串），且都属可选，
+        // 省略它避免个别实现因类型不符拒收整条合并转发。
+        content: sanitizeForwardSegments(rawSegments, options),
+      },
+    };
+  });
+}
+
+/**
+ * 合并转发失败是否属于「确定没发出去」：只有协议端明确回错才算。
+ * 超时 / 连接断开都是「可能已送达」，重发会让群里收到重复的聊天记录。
+ */
+export function isDefinitiveForwardRejection(error: unknown): boolean {
+  if (!(error instanceof BotWorkflowError)) return false;
+  if (error instanceof OneBotActionTimeoutError) return false;
+  if (error instanceof OneBotConnectionUnavailableError) return false;
+  return true;
+}
+
+/**
+ * 降级成普通群消息时用的段净化：私聊里的 at / reply 在群聊里不能原样发
+ * （at 会真的 @ 到群成员、reply 指向私聊和不存在的消息），统一换成文本。
+ */
+export function sanitizeSegmentsForGroupSend(segments: OneBotMessageSegment[]): OneBotMessageSegment[] {
+  const normalized = segments.flatMap((segment): OneBotMessageSegment[] => {
+    const data = segment.data ?? {};
+    if (segment.type === "at") {
+      const label = String(data.card ?? data.name ?? data.qq ?? "").trim();
+      return [{ type: "text", data: { text: label ? `@${label}` : "@某人" } }];
+    }
+    if (segment.type === "reply") {
+      return [{ type: "text", data: { text: "[引用消息]" } }];
+    }
+    if (segment.type === "node") {
+      return [{ type: "text", data: { text: "[聊天记录]" } }];
+    }
+    return [segment];
+  });
+  return sanitizeForwardSegments(normalized);
+}
+
+/**
+ * 清理合并转发节点里 QQ 显示不出来的段。
+ * 默认只处理商城表情 / 超级表情 / markdown / 空图片，其余（图片、视频、分享卡片、名片、
+ * 文件、语音、链接）原样透传，保证「原样转发」。
+ * `degradeUnsupported` 用于协议端明确拒收后的第二次尝试：把语音/文件/嵌套聊天记录
+ * 这类跨会话不支持的元素换成文本，尽量把整轮消息送出去。
+ */
+export function sanitizeForwardSegments(
+  segments: OneBotMessageSegment[],
+  options: { degradeUnsupported?: boolean } = {},
+): OneBotMessageSegment[] {
+  return segments.flatMap((segment): OneBotMessageSegment[] => {
+    const type = segment.type ?? "";
+    const data = segment.data ?? {};
+    const asText = (text: string): OneBotMessageSegment[] => [{ type: "text", data: { text } }];
+    switch (type) {
+      case "mface":
+        return asText(`[${String(data.summary ?? "超级表情")}]`);
+      case "markdown":
+        return asText("[Markdown消息]");
+      case "image": {
+        if (String(data.file ?? "") === "marketface") {
+          return asText(`[${String(data.summary ?? "商城表情")}]`);
+        }
+        if (!data.file && !data.url && !data.path) {
+          return asText("[图片]");
+        }
+        return [segment];
+      }
+      case "record":
+      case "ptt":
+        return options.degradeUnsupported ? asText("[语音]") : [segment];
+      case "file":
+        return options.degradeUnsupported
+          ? asText(`[文件] ${String(data.name ?? data.file ?? "").trim()}`.replace(/\s+$/, ""))
+          : [segment];
+      case "forward":
+        return options.degradeUnsupported ? asText("[聊天记录]") : [segment];
+      default:
+        return [segment];
+    }
+  });
+}
+
+/** 审核群指令依赖的租户插件开关。 */
+export type ReviewPluginFlags = {
+  graduation: boolean;
+  campaigns: boolean;
+};
+
+type TenantPluginConfig = Awaited<ReturnType<typeof readTenantPluginConfig>>;
+
+export function toReviewPluginFlags(config: Pick<TenantPluginConfig, "graduation" | "campaigns">): ReviewPluginFlags {
+  return { graduation: config.graduation.enabled, campaigns: config.campaigns.enabled };
+}
+
+/**
+ * Bot 多彩消息的租户配置快照：开关 + 按消息类型取管理员自定义语句。
+ * 语句随快照一起传递，不再写模块级全局——同一进程里多个租户的消息并发格式化时，
+ * 全局表会被相邻租户的读取覆盖，导致串用他人语句。
+ */
+export type BotStylishSection = {
+  enabled: boolean;
+  messages: (type: string) => string[] | undefined;
+};
+
+const disabledBotStylishSection: BotStylishSection = { enabled: false, messages: () => undefined };
+
+/**
+ * 从租户插件配置里取出多彩消息快照。
+ * 同步调用，便于与 readTenantPluginConfig 共用同一次读取。
+ */
+function readBotStylishSection(config: TenantPluginConfig): BotStylishSection {
+  const pool: Record<string, string[]> = {};
+  for (const entry of config.botStylishMessages.messageTypes) {
+    if (entry.enabled && entry.messages.length > 0) {
+      pool[entry.type] = entry.messages;
+    }
+  }
+  return {
+    enabled: config.botStylishMessages.enabled,
+    messages: (type) => pool[type],
+  };
+}
+
+/**
+ * 审核群帮助文本。核心指令恒定，插件指令只在对应插件启用时展示，
+ * 避免墙里没开插件却把 #毕业通过 / #投票通过 列在帮助里。
+ * `includePrivateReply`：只有当前群承担私聊转发（即转发的目标群就是本群）时才列出 #回复。
+ */
+export function buildReviewHelp(
+  flags: ReviewPluginFlags | null,
+  options: { includePrivateReply?: boolean } = {},
+): string {
+  return [
+    "审核命令：",
+    "#帮助 （查看这份说明，直接发「帮助」或 help 也行）",
+    "#通过 <稿件id>",
+    "#全部通过",
+    "#审核队列",
+    "#拒绝 <理由> <稿件id>",
+    "#重发 <稿件id>",
+    ...(options.includePrivateReply === false ? [] : ["#回复 <内容> （引用转发私信后使用）"]),
+    "#发布 <内容> （可附带图片，选择直接发布或以墙的身份投稿发布）",
+    "#撤回 [tid] （回复 #发布 成功消息可撤回刚发布的说说）",
+    "#撤回通过 <稿件id> （同意作者的撤回申请）",
+    "#撤回拒绝 <理由> <稿件id> （拒绝撤回申请）",
+    "#封禁 <QQ号> <理由> 或 ban <QQ号> <理由>（再次操作会更新封禁）",
+    "#解封 <QQ号> 或 unban <QQ号>",
+    ...(flags?.graduation ? ["#毕业通过 <毕业去向编号>", "#毕业拒绝 <理由> <毕业去向编号>"] : []),
+    ...(flags?.campaigns ? ["#投票通过 <竞选编号>", "#投票拒绝 <理由> <竞选编号>"] : []),
+    "#好友数",
+    "#登录 或 #刷新qzone cookies",
+    "#扫码登录",
+    "省略命令前缀时请先 @ 机器人；也可以引用本墙审核通知回复过或拒。",
+  ].join("\n");
+}
+
+/**
+ * 审核群指令 → 所属预设插件。预设插件只在网页路由与前端做了开关检查，
+ * 指令层必须同样拦截，否则插件关闭后仍能从群里处理对应记录（网页端同一操作是 403）。
+ */
+const reviewPluginCommandOwners = new Map<string, { plugin: keyof ReviewPluginFlags; label: string }>([
+  ["毕业通过", { plugin: "graduation", label: "毕业去向" }],
+  ["毕业拒绝", { plugin: "graduation", label: "毕业去向" }],
+  ["投票通过", { plugin: "campaigns", label: "投票竞选" }],
+  ["投票拒绝", { plugin: "campaigns", label: "投票竞选" }],
+]);
+
+/**
+ * 插件未启用时返回给审核群的提示；核心指令返回 null。
+ * flags 为 null 表示配置读取失败：保持失败关闭，但给出可区分的原因。
+ */
+export function resolveReviewPluginCommandBlock(commandName: string, flags: ReviewPluginFlags | null): string | null {
+  const owner = reviewPluginCommandOwners.get(commandName);
+  if (!owner) {
+    return null;
+  }
+  if (!flags) {
+    return `暂时无法读取本墙的插件配置，${commandName} 指令未执行，请稍后重试。`;
+  }
+  if (flags[owner.plugin]) {
+    return null;
+  }
+  return `本墙未开启「${owner.label}」插件，${commandName} 指令暂不可用；请在 管理 → 插件 中启用后重试。`;
+}
+
+/** 去掉管理员自定义提示里已经不属于本群的 #回复 行。 */
+export function stripPrivateReplyHelpLines(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("#回复"))
+    .join("\n")
+    .trim();
+}
+
+/** 与 BotAccount.reviewGroupMessageReply 的数据库默认值一致，用于识别「管理员没有改过」的默认文本。 */
+const defaultReviewGroupMessageReply = "审核命令：\n#通过 <稿件id>\n#拒绝 <理由> <稿件id>\n#重发 <稿件id>\n#登录 或 #刷新qzone cookies\n#扫码登录";
 
 function readRecallReason(comment: string | undefined): string | null {
   const prefix = "用户申请撤回：";
@@ -316,6 +621,58 @@ function readRecallReason(comment: string | undefined): string | null {
     return null;
   }
   return comment.slice(prefix.length).trim() || null;
+}
+
+/**
+ * 清洗「#撤回 <tid>」参数：接受完整裸 tid 或 `tid:`/`tid：` 前缀形式（容忍冒号后空白），
+ * 首尾包裹的括号、标点会被剥除后再整体校验，其他输入返回 null。
+ * 注意：字符类用 \uXXXX 转义而非字面 CJK 字符——bun(JSC) 对类内 `\】` 这类
+ * identity escape 解析有误，实测双重失败：被转义字符本身不再匹配（首尾标点剥不干净、
+ * 合法 tid 被拒），且会让无关字符（如数字）错误落入字符类。node(V8) 行为正常。
+ */
+export function sanitizeQZoneTid(raw: string | null | undefined): string | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw
+    .trim()
+    .replace(/^[(\uFF08\[\{\u3010\u300C\u300E\u300A<\uFF1C]+/, "")
+    .replace(/[)\uFF09\]\}\u3011\u300D\u300F\u300B>\uFF1E.,\uFF0C\u3001\u3002;\uFF1B!\uFF01?\uFF1F]+$/, "");
+  const prefixed = trimmed.match(/^tid[:：]\s*([A-Za-z0-9_-]+)$/i);
+  const bare = trimmed.match(/^([A-Za-z0-9_-]+)$/);
+  const value = prefixed?.[1] ?? bare?.[1] ?? null;
+  return value && !/^tid$/i.test(value) ? value : null;
+}
+
+/** 从 bot 消息文本中提取 `(tid:xxx)` 形式的 qzoneTid（发布成功消息），解析不出返回 null。 */
+export function extractQZoneTidFromMessageText(text: string | null | undefined): string | null {
+  if (!text) {
+    return null;
+  }
+  const match = text.match(/tid[:：]([A-Za-z0-9_-]+)/);
+  return match ? (match[1] ?? null) : null;
+}
+
+/**
+ * Classify a OneBot connection liveness probe.
+ *
+ * `stale` means the socket is no longer the registered connection: a reconnect
+ * replaced it, or its own close handler already ran. That is a per-socket
+ * condition and MUST NOT tear the tenant down — doing so also kills the fresh
+ * connection and permanently deactivates the interaction fence, after which
+ * every reconnect is rejected with `tenant inactive` until an operator pauses
+ * and resumes the tenant.
+ */
+export type ConnectionLiveness = "ok" | "stale" | "tenant-gone";
+
+export function classifyConnectionLiveness(input: {
+  present: boolean;
+  fenceCurrent: boolean;
+  tenantActive: boolean;
+}): ConnectionLiveness {
+  if (!input.present) return "stale";
+  if (!input.fenceCurrent || !input.tenantActive) return "tenant-gone";
+  return "ok";
 }
 
 export class OneBotRuntime {
@@ -328,12 +685,19 @@ export class OneBotRuntime {
   private readonly pendingActions = new Map<string, PendingAction>();
   private readonly privateAutoReplyAt = new Map<string, number>();
   private readonly privateForwardBuffers = new Map<string, PrivateForwardBuffer>();
+  /** 正在发送中的转发任务，close() 时要等它们结束，否则缓冲已出队、消息会丢。 */
+  private readonly privateForwardFlushes = new Map<string, Promise<void>>();
+  private closing = false;
   private readonly privatePostAggregateBuffers = new Map<string, PrivatePostAggregateBuffer>();
   private readonly privatePostPendingPublishModes = new Map<string, PrivatePostPendingPublishMode>();
   private readonly privatePostPendingModes = new Map<string, PrivatePostPendingMode>();
   private readonly privatePostPendingConfirms = new Map<string, PrivatePostPendingConfirm>();
+  /** 确认阶段已合并的消息 id：OneBot 重投同一条消息时不重复追加正文/图片。 */
+  private readonly privatePostAppendedMessageIds = new Map<string, Set<string>>();
+  /** 同一份草稿的写操作（提交/追加/取消）串行执行，避免确认与补内容交错时互相覆盖。 */
+  private readonly privatePostLocks = new Map<string, Promise<void>>();
   private readonly privatePostDrafts = new Map<string, PrivatePostDraft>();
-  private readonly privatePostSubmissionsInFlight = new Set<string>();
+  private readonly reviewPublishModeSelections = new Map<string, ReviewPublishModeSelection>();
   private readonly privateRegistrationCoordinator = new PrivateRegistrationCoordinator<Awaited<ReturnType<typeof registerUserViaBot>>>();
   private readonly privatePasswordResetCoordinator = new PrivateRegistrationCoordinator<Awaited<ReturnType<typeof resetPasswordViaBot>>>();
   private readonly pendingFriendRequestFlags = new Set<string>();
@@ -342,6 +706,13 @@ export class OneBotRuntime {
   private static readonly MAX_FORWARD_MSG_ID_MAP_SIZE = 500;
   private readonly qzoneProtocolAutoRefreshFailures = new Map<string, QZoneProtocolAutoRefreshFailure>();
   private readonly qzoneProtocolAutoRefreshInFlight = new Map<string, Promise<{ cookieNames: string[]; session: { id: string } }>>();
+  /**
+   * Bot 掉线通知：宽限期内重连就不发信，宽限到期仍离线才发（按 botAccountId 记）。
+   * 前提是单实例部署——在线状态只在进程内，跨实例需要外部共享状态才有意义。
+   */
+  private readonly botOfflineAlertTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly botOfflineSince = new Map<string, number>();
+  private readonly botOfflineAlertSentAt = new Map<string, number>();
   private readonly reviewQueueReminderTimer: Timer | null;
   private readonly connectionHealthTimer: Timer | null;
   private readonly inboxRetryTimer: Timer | null;
@@ -394,7 +765,55 @@ export class OneBotRuntime {
         }, 60 * 60 * 1000);
   }
 
-  close() {
+  /**
+   * 读取 tenant 的 Bot 多彩消息配置快照（开关 + 自定义语句）。
+   * 读取失败按「关闭」处理。
+   */
+  private async resolveBotStylish(tenantId: string): Promise<BotStylishSection> {
+    try {
+      return readBotStylishSection(await readTenantPluginConfig(prisma, tenantId));
+    } catch {
+      return disabledBotStylishSection;
+    }
+  }
+
+  /**
+   * 多彩消息唯一开关 = 插件配置里的 enabled（插件配置页是唯一管理入口）。
+   */
+  private async resolveStylishEnabled(tenantId: string): Promise<boolean> {
+    return (await this.resolveBotStylish(tenantId)).enabled;
+  }
+
+  /** 读取租户插件配置；失败时记录日志并返回 null（调用方据此失败关闭）。 */
+  private async readPluginConfigSafe(tenantId: string): Promise<TenantPluginConfig | null> {
+    try {
+      return await readTenantPluginConfig(prisma, tenantId);
+    } catch (error) {
+      this.logger.warn({ error, tenantId }, "failed to read tenant plugin config for review commands");
+      return null;
+    }
+  }
+
+  /** 审核群指令依赖的插件开关；配置读取失败返回 null，与「插件关闭」区分开。 */
+  private async resolveReviewPluginFlags(tenantId: string): Promise<ReviewPluginFlags | null> {
+    const config = await this.readPluginConfigSafe(tenantId);
+    return config ? toReviewPluginFlags(config) : null;
+  }
+
+  async close() {
+    // 先把缓冲里的私聊尽量转出去，再停心跳/拒绝挂起动作（滚动重启不丢消息）
+    this.closing = true;
+    await this.drainPrivateForwardBuffers();
+    for (const [key, buffer] of Array.from(this.privateForwardBuffers)) {
+      if (buffer.timer) clearTimeout(buffer.timer);
+      this.privateForwardBuffers.delete(key);
+    }
+    // 主动关停不是故障，清掉待发的掉线通知，避免重启时误发邮件。
+    for (const timer of this.botOfflineAlertTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.botOfflineAlertTimers.clear();
+    this.botOfflineSince.clear();
     if (this.reviewQueueReminderTimer) {
       clearInterval(this.reviewQueueReminderTimer);
     }
@@ -416,7 +835,35 @@ export class OneBotRuntime {
     }
   }
 
-  disconnectTenant(tenantId: string) {
+  /**
+   * 进程关闭前把缓冲里的私聊全部发一次；同时等待已经开始发送（已出队）的任务，
+   * 否则 close() 之后这些消息会随挂起动作一起被拒绝。失败只记日志，不阻断关闭。
+   */
+  async drainPrivateForwardBuffers() {
+    for (let round = 0; round < 3; round += 1) {
+      const keys = Array.from(this.privateForwardBuffers.keys());
+      const tasks = [
+        ...keys.map((key) => this.flushPrivateForwardBuffer(key).catch(() => undefined)),
+        ...Array.from(this.privateForwardFlushes.values()),
+      ];
+      if (tasks.length === 0) return;
+      await Promise.allSettled(tasks);
+      if (this.privateForwardBuffers.size === 0 && this.privateForwardFlushes.size === 0) return;
+    }
+  }
+
+  async disconnectTenant(tenantId: string) {
+    // 先把该墙还在缓冲里的私聊发出去，再退栅栏/关连接——断开之后 callAction 必然失败
+    const pendingKeys = Array.from(this.privateForwardBuffers.entries())
+      .filter(([, buffer]) => buffer.tenantId === tenantId)
+      .map(([key]) => key);
+    for (const key of pendingKeys) {
+      const buffer = this.privateForwardBuffers.get(key);
+      if (buffer?.timer) clearTimeout(buffer.timer);
+    }
+    if (pendingKeys.length > 0) {
+      await Promise.all(pendingKeys.map((key) => this.flushPrivateForwardBuffer(key).catch(() => undefined)));
+    }
     this.interactionFence.deactivate(tenantId);
     for (const connection of Array.from(this.connections)) {
       if (connection.tenantId !== tenantId) {
@@ -425,7 +872,7 @@ export class OneBotRuntime {
       connection.socket.close?.(1008, "tenant inactive");
       this.connections.delete(connection);
     }
-    for (const [key, buffer] of this.privateForwardBuffers) {
+    for (const [key, buffer] of Array.from(this.privateForwardBuffers)) {
       if (buffer.tenantId === tenantId) {
         if (buffer.timer) clearTimeout(buffer.timer);
         this.privateForwardBuffers.delete(key);
@@ -441,10 +888,19 @@ export class OneBotRuntime {
         this.privatePostAggregateBuffers.delete(key);
       }
     }
-    for (const stateMap of [this.privatePostPendingModes, this.privatePostPendingConfirms, this.privatePostDrafts]) {
+    const clearedPostKeys = new Set<string>();
+    for (const stateMap of [this.privatePostPendingPublishModes, this.privatePostPendingModes, this.privatePostPendingConfirms, this.privatePostDrafts]) {
       for (const [key, state] of stateMap) {
-        if (state.tenantId === tenantId) stateMap.delete(key);
+        if (state.tenantId === tenantId) {
+          stateMap.delete(key);
+          clearedPostKeys.add(key);
+        }
       }
+    }
+    // 草稿键是 `botQqUin:userQqUin`，只能按被清掉的键回收去重表与写锁。
+    for (const key of clearedPostKeys) {
+      this.privatePostAppendedMessageIds.delete(key);
+      this.privatePostLocks.delete(key);
     }
     for (const [flag, pending] of this.pendingFriendRequestTimers) {
       if (pending.tenantId === tenantId) {
@@ -493,6 +949,8 @@ export class OneBotRuntime {
     this.mutedBotAccountIds.delete(connection.botAccountId);
     this.monitoredBotAccountIds.add(connection.botAccountId);
     this.connectionOfflineCandidates.delete(connection.botAccountId);
+    // 连接回来就撤销待发的掉线通知：宽限期内重连属于正常抖动。
+    this.clearBotOfflineAlert(connection.botAccountId);
     this.markBotSeen(connection).catch((error) => this.logger.warn({ error, selfId: connection.selfId }, "failed to mark onebot bot seen"));
     this.handleBotConnectionRecovered(connection).catch((error) => {
       this.logger.warn({ error, botAccountId: connection.botAccountId }, "failed to handle onebot connection recovery");
@@ -506,11 +964,12 @@ export class OneBotRuntime {
     socket.on("close", () => {
       this.connections.delete(connection);
       this.noteConnectionUnhealthy(connection, "OneBot WebSocket 连接已断开");
+      this.scheduleBotOfflineAlert(connection);
       for (const [echo, pending] of this.pendingActions) {
         if (pending.connection !== connection) continue;
         clearTimeout(pending.timer);
         this.pendingActions.delete(echo);
-        pending.reject(new BotWorkflowError("OneBot 连接已断开", 503));
+        pending.reject(new OneBotConnectionUnavailableError("OneBot 连接已断开"));
       }
     });
     socket.on("error", (error) => {
@@ -519,6 +978,116 @@ export class OneBotRuntime {
     });
 
     this.logger.info({ botAccountId: connection.botAccountId, tenantId: connection.tenantId, selfId: connection.selfId }, "onebot websocket connected");
+  }
+
+  /** 连接恢复时撤销待发的掉线通知（宽限期内重连属于正常抖动）。 */
+  private clearBotOfflineAlert(botAccountId: string) {
+    const timer = this.botOfflineAlertTimers.get(botAccountId);
+    if (timer) {
+      clearTimeout(timer);
+      this.botOfflineAlertTimers.delete(botAccountId);
+    }
+    this.botOfflineSince.delete(botAccountId);
+  }
+
+  /**
+   * 连接断开后不立刻发信：NapCat 常规重连在秒级，直接发会变成抖动刷屏。
+   * 宽限期到期仍没有该 bot 的新连接，才真正走通知判定。
+   */
+  /** 此刻是否仍处于「本轮离线」状态：进程未关停、没有任何活跃连接、离线起点没被刷新。 */
+  private isBotOfflineAlertValid(botAccountId: string, offlineSince: number): boolean {
+    return !shouldCancelBotOfflineAlert({
+      closing: this.closing,
+      activeConnections: Array.from(this.connections).filter((item) => item.botAccountId === botAccountId).length,
+      currentOfflineSince: this.botOfflineSince.get(botAccountId),
+      expectedOfflineSince: offlineSince,
+    });
+  }
+
+  private scheduleBotOfflineAlert(connection: OneBotConnection) {
+    if (this.closing) {
+      return;
+    }
+    if (this.botOfflineAlertTimers.has(connection.botAccountId)) {
+      return;
+    }
+    // 旧连接的 close 可能晚于新连接建立：此时 bot 其实在线，不该起计时。
+    if (Array.from(this.connections).some((item) => item.botAccountId === connection.botAccountId)) {
+      return;
+    }
+    const offlineSince = Date.now();
+    this.botOfflineSince.set(connection.botAccountId, offlineSince);
+    const timer = setTimeout(() => {
+      this.botOfflineAlertTimers.delete(connection.botAccountId);
+      void this.dispatchBotOfflineAlert({
+        botAccountId: connection.botAccountId,
+        tenantId: connection.tenantId,
+        selfId: connection.selfId,
+        offlineSince,
+      }).catch((error) => {
+        this.logger.warn({ error, botAccountId: connection.botAccountId }, "failed to dispatch bot offline alert");
+      });
+    }, BOT_OFFLINE_ALERT_GRACE_MS);
+    // 常驻进程里这个定时器不该单独撑住事件循环。
+    timer.unref?.();
+    this.botOfflineAlertTimers.set(connection.botAccountId, timer);
+  }
+
+  private async dispatchBotOfflineAlert(input: {
+    botAccountId: string;
+    tenantId: string;
+    selfId: string | null;
+    offlineSince: number;
+  }) {
+    if (!this.isBotOfflineAlertValid(input.botAccountId, input.offlineSince)) {
+      return;
+    }
+    const bot = await prisma.botAccount.findUnique({
+      where: { id: input.botAccountId },
+      select: { id: true, tenantId: true, displayName: true, qqUin: true, enabled: true },
+    });
+    // 绑定被删除或已被管理员停用的 bot，断开是预期状态，不该告警。
+    if (!bot || !bot.enabled) {
+      return;
+    }
+    // 暂停 / 归档的墙本来就不允许建立连接，断开同样属预期。
+    if (!(await isTenantRuntimeActive(prisma, bot.tenantId))) {
+      return;
+    }
+    const pluginConfig = await readTenantPluginConfig(prisma, bot.tenantId);
+    const alertConfig = pluginConfig.botAlert;
+    // 读库/读配置期间可能已重连，或进程开始关停：发信前再确认一次，别给已恢复的 bot 报警。
+    if (!this.isBotOfflineAlertValid(input.botAccountId, input.offlineSince)) {
+      return;
+    }
+    const now = Date.now();
+    const shouldAlert = shouldSendBotOfflineAlert({
+      pluginEnabled: alertConfig.enabled,
+      notifyOnDisconnect: alertConfig.notifyOnDisconnect,
+      hasRecipients: alertConfig.toEmails.length > 0,
+      stillConnected: false,
+      now,
+      lastAlertAt: this.botOfflineAlertSentAt.get(bot.id) ?? null,
+    });
+    if (!shouldAlert) {
+      return;
+    }
+    // 先占冷却再发信：否则并发派发（两条连接先后断开）会同时通过检查，各发一封。
+    this.botOfflineAlertSentAt.set(bot.id, now);
+    const offlineFor = formatBotOfflineDuration(now - input.offlineSince);
+    const sent = await this.sendBotAlertEmail(
+      bot,
+      "Bot 连接断开",
+      `已断开 ${offlineFor} 且没有重连（QQ ${bot.qqUin.toString()}，会话 ${input.selfId ?? "未知"}）`,
+      "disconnect",
+      "请检查该墙号的 NapCat / QQ 进程是否存活、能否访问 Campux 服务（反向 WS 出站），恢复后无需重新扫码。",
+      // 最后一次复核放在真正发信前：sendBotAlertEmail 内部还有动态导入与配置读取。
+      () => this.isBotOfflineAlertValid(input.botAccountId, input.offlineSince),
+    );
+    if (!sent) {
+      // 发送失败不占冷却，下一次断开会重试。
+      this.botOfflineAlertSentAt.delete(bot.id);
+    }
   }
 
   async notifyNewPost(postId: string) {
@@ -578,6 +1147,27 @@ export class OneBotRuntime {
     await this.sendBotReviewGroupMessage(bot, message, "failed to notify review group");
   }
 
+  async notifyAiReviewAssistance(postId: string) {
+    const post = await prisma.post.findUnique({ where: { id: postId }, select: { id: true, tenantId: true, displayId: true } });
+    if (!post) return;
+    const bot = await this.findTenantReviewNotificationBot(post.tenantId);
+    if (!bot?.reviewGroupId) return;
+    void (async () => {
+      try {
+        const record = await prisma.postAiAnalysis.findFirst({
+          where: { tenantId: post.tenantId, postId: post.id, mode: { in: ["assist", "auto"] } }, orderBy: [{ version: "desc" }],
+          select: { id: true, mode: true, status: true, riskLevel: true, confidence: true, categories: true, sensitiveFindings: true, suggestedAction: true, reasons: true, maskedText: true, rewrittenText: true, rejectionReason: true, autoDecision: true, autoDecisionReason: true },
+        });
+        if (!record || (record.mode !== "assist" && record.mode !== "auto")) return;
+        const review = parsePostReviewAnalysisRecord(record);
+        if (!review) return;
+        await this.callAction(bot.qqUin.toString(), "send_group_forward_msg", { group_id: Number(bot.reviewGroupId), messages: buildAiReviewForwardNodes(post.displayId, review) });
+      } catch (error) {
+        this.logger.warn({ error, postId, botQqUin: bot.qqUin.toString(), groupId: bot.reviewGroupId }, "failed to send AI review assistance forward");
+      }
+    })();
+  }
+
   async notifyPostCancelled(postId: string) {
     const post = await prisma.post.findUnique({
       where: {
@@ -590,7 +1180,7 @@ export class OneBotRuntime {
     if (!post) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
     await this.sendTenantReviewNotification(post.tenantId, formatPostCancelled(post.displayId, stylishEnabled));
   }
 
@@ -616,7 +1206,7 @@ export class OneBotRuntime {
     if (!post) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
     const message = formatRecallRequestNotification(
       post.displayId,
       post.author.displayName ?? "未命名用户",
@@ -627,7 +1217,7 @@ export class OneBotRuntime {
     await this.sendTenantReviewNotification(post.tenantId, message);
   }
 
-  async notifyPostRecalled(postId: string, targetCount: number, opts?: { skipAuthor?: boolean; manuallyRecalled?: boolean; reason?: string }) {
+  async notifyPostRecalled(postId: string, targetCount: number, opts?: { skipAuthor?: boolean; skipGroup?: boolean; manuallyRecalled?: boolean; reason?: string }) {
     const post = await prisma.post.findUnique({
       where: {
         id: postId,
@@ -639,13 +1229,16 @@ export class OneBotRuntime {
     if (!post) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
-    const groupSuffix = [
-      opts?.manuallyRecalled ? "管理员已手动撤回批量发布内容" : "",
-      opts?.skipAuthor ? "静默撤回，未通知作者" : "",
-      opts?.reason ? `撤回理由：${opts.reason}` : "",
-    ].filter(Boolean).map((message) => `（${message}）`).join("\n");
-    await this.sendTenantReviewNotification(post.tenantId, formatPostRecalledGroup(post.displayId, targetCount, stylishEnabled) + (groupSuffix ? `\n${groupSuffix}` : ""));
+    const botStylish = await this.resolveBotStylish(post.tenantId);
+    const stylishEnabled = botStylish.enabled;
+    if (!opts?.skipGroup) {
+      const groupSuffix = [
+        opts?.manuallyRecalled ? "管理员已手动撤回批量发布内容" : "",
+        opts?.skipAuthor ? "静默撤回，未通知作者" : "",
+        opts?.reason ? `撤回理由：${escapeCqCode(opts.reason)}` : "",
+      ].filter(Boolean).map((message) => `（${message}）`).join("\n");
+      await this.sendTenantReviewNotification(post.tenantId, formatPostRecalledGroup(post.displayId, targetCount, stylishEnabled) + (groupSuffix ? `\n${groupSuffix}` : ""));
+    }
 
     if (opts?.skipAuthor) {
       return;
@@ -661,7 +1254,7 @@ export class OneBotRuntime {
       },
     });
     for (const bot of bots) {
-      await this.sendPrivateMessage(bot.qqUin.toString(), post.author.qqUin, formatRecallSuccess(post.displayId, stylishEnabled)).catch((error) => {
+      await this.sendPrivateMessage(bot.qqUin.toString(), post.author.qqUin, formatRecallSuccess(post.displayId, stylishEnabled, botStylish.messages("recallSuccess"))).catch((error) => {
         this.logger.warn({ error, botQqUin: bot.qqUin.toString(), userQqUin: post.author.qqUin.toString(), postId }, "failed to notify post recalled");
       });
     }
@@ -679,7 +1272,7 @@ export class OneBotRuntime {
     if (!post) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
     await this.sendTenantReviewNotification(post.tenantId, formatRecallRejectedNotification(post.displayId, reason, stylishEnabled));
 
     const bots = await prisma.botAccount.findMany({
@@ -708,7 +1301,7 @@ export class OneBotRuntime {
       return;
     }
     const failed = results.filter((result) => !result.ok);
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
     const message = formatRecallFailedNotification(post.displayId, failed.map((r) => ({
       targetName: r.targetName,
       qzoneTid: r.qzoneTid,
@@ -739,10 +1332,10 @@ export class OneBotRuntime {
         createdAt: "asc",
       },
     });
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const botStylish = await this.resolveBotStylish(post.tenantId);
     const message = status === "approved"
-      ? formatReviewApproved(post.displayId, stylishEnabled)
-      : formatReviewRejected(post.displayId, comment?.trim() || "审核拒绝", stylishEnabled);
+      ? formatReviewApproved(post.displayId, botStylish.enabled, botStylish.messages("reviewApproved"))
+      : formatReviewRejected(post.displayId, comment?.trim() || "审核拒绝", botStylish.enabled, botStylish.messages("reviewRejected"));
 
     for (const bot of bots) {
       await this.sendPrivateMessage(bot.qqUin.toString(), post.author.qqUin, message).catch((error) => {
@@ -771,12 +1364,12 @@ export class OneBotRuntime {
     if (!post) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const botStylish = await this.resolveBotStylish(post.tenantId);
     if (!target) {
-      await this.sendTenantReviewNotification(post.tenantId, formatPublishSuccess(post.displayId, externalId, stylishEnabled));
+      await this.sendTenantReviewNotification(post.tenantId, formatPublishSuccess(post.displayId, externalId, botStylish.enabled, botStylish.messages("publishSuccess")));
       return;
     }
-    await this.sendBotReviewGroupMessage(target.botAccount, formatPublishSuccessWithTarget(post.displayId, target.displayName, externalId, stylishEnabled), "failed to notify publish succeeded");
+    await this.sendBotReviewGroupMessage(target.botAccount, formatPublishSuccessWithTarget(post.displayId, target.displayName, externalId, botStylish.enabled), "failed to notify publish succeeded");
   }
 
   
@@ -800,7 +1393,7 @@ export class OneBotRuntime {
     if (bots.length === 0) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
     const message = formatAuthorPublishSuccess(post.displayId, stylishEnabled);
     for (const bot of bots) {
       await this.sendPrivateMessage(bot.qqUin.toString(), post.author.qqUin, message).catch((error) => {
@@ -832,7 +1425,7 @@ export class OneBotRuntime {
     if (!post) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
     const lines = [
       formatPublishFailed(post.displayId, !!options?.needsLogin, stylishEnabled),
       target ? `目标：${target.displayName}（${target.botAccount.displayName} / QQ ${target.botAccount.qqUin.toString()}）` : null,
@@ -842,6 +1435,40 @@ export class OneBotRuntime {
     ].filter((line): line is string => Boolean(line));
     if (target) {
       await this.sendBotReviewGroupMessage(target.botAccount, lines.join("\n"), "failed to notify publish failed");
+    } else {
+      await this.sendTenantReviewNotification(post.tenantId, lines.join("\n"));
+    }
+  }
+
+  async notifyPublishRetryScheduled(postId: string, targetId: string, message: string, options?: { nextRunAt?: Date | null }) {
+    const post = await prisma.post.findUnique({
+      where: {
+        id: postId,
+      },
+      include: {
+        tenant: true,
+      },
+    });
+    const target = await prisma.publishTarget.findUnique({
+      where: {
+        id: targetId,
+      },
+      include: {
+        botAccount: true,
+      },
+    });
+    if (!post) {
+      return;
+    }
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
+    const lines = [
+      formatPublishRetryScheduled(post.displayId, stylishEnabled),
+      target ? `目标：${target.displayName}（${target.botAccount.displayName} / QQ ${target.botAccount.qqUin.toString()}）` : null,
+      `原因：${message}`,
+      options?.nextRunAt ? `下次重试：${formatDateTime(options.nextRunAt)}` : null,
+    ].filter((line): line is string => Boolean(line));
+    if (target) {
+      await this.sendBotReviewGroupMessage(target.botAccount, lines.join("\n"), "failed to notify publish retry scheduled");
     } else {
       await this.sendTenantReviewNotification(post.tenantId, lines.join("\n"));
     }
@@ -867,7 +1494,7 @@ export class OneBotRuntime {
     if (!post) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, post.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(post.tenantId);
     const lines = [
       formatPublishWaiting(post.displayId, stylishEnabled),
       target ? `目标：${target.displayName}（${target.botAccount.displayName} / QQ ${target.botAccount.qqUin.toString()}）` : null,
@@ -928,7 +1555,7 @@ export class OneBotRuntime {
 
   async refreshQZoneCookiesByProtocol(
     botAccountId: string,
-    reason: "heartbeat_invalid" | "publish_login_required" | "publish_preflight_invalid" | "admin_check" | "review_group_refresh",
+    reason: "heartbeat_invalid" | "publish_login_required" | "publish_preflight_invalid" | "publish_preflight_stale" | "admin_check" | "review_group_refresh",
   ) {
     const cachedFailure = this.qzoneProtocolAutoRefreshFailures.get(botAccountId);
     if (cachedFailure) {
@@ -955,7 +1582,7 @@ export class OneBotRuntime {
 
   private async doRefreshQZoneCookiesByProtocol(
     botAccountId: string,
-    reason: "heartbeat_invalid" | "publish_login_required" | "publish_preflight_invalid" | "admin_check" | "review_group_refresh",
+    reason: "heartbeat_invalid" | "publish_login_required" | "publish_preflight_invalid" | "publish_preflight_stale" | "admin_check" | "review_group_refresh",
   ) {
     const bot = await prisma.botAccount.findUnique({
       where: {
@@ -993,11 +1620,37 @@ export class OneBotRuntime {
         { source: reason },
       );
       this.qzoneProtocolAutoRefreshFailures.delete(bot.id);
-      await this.notifyQZoneCookiesAutoRefreshed(bot.id, reason, result.cookieNames.length, checked?.healthMessage ?? null);
+      // 发布链路会自己发“已自动刷新并安排重试”的通知；这里只保留心跳触发的成功通知，
+      // 避免同一件事在群里连发两条语义冲突的消息（“后台一切正常”紧接着“发表失败”）。
+      if (reason === "heartbeat_invalid") {
+        await this.notifyQZoneCookiesAutoRefreshed(bot.id, reason, result.cookieNames.length, checked?.healthMessage ?? null);
+      }
       await this.resumeWaitingPublishAttemptsForBot(bot.id);
       return result;
-    } catch (error) {
-      const errorMessage = toErrorMessage(error);
+    } catch (caught) {
+      const errorMessage = caught instanceof Error ? caught.message : String(caught);
+      // OneBot 连接瞬时不可用（如 NapCat 重连窗口）或动作响应超时：bot 实际仍然在线，
+      // 这不是登录态失效也不是刷新能力损坏，不应发告警邮件、也不应进入失败冷却，
+      // 否则每次 #发布 都可能误报“onebot 链接不在线”。等下一次心跳重试即可。
+      const error = caught instanceof OneBotConnectionUnavailableError || caught instanceof OneBotActionTimeoutError
+        ? new QZoneProtocolAutoRefreshTransientError(errorMessage)
+        : caught;
+      if (isQZoneProtocolAutoRefreshTransientError(error)) {
+        await writeAuditLog({
+          tenantId: bot.tenantId,
+          actorId: null,
+          action: "bot.qzone.cookies.auto_refresh_skipped_transient",
+          targetType: "bot_account",
+          targetId: bot.id,
+          detail: {
+            reason,
+            source: "protocol",
+            error: errorMessage,
+          },
+        }).catch(() => {});
+        this.logger.warn({ botAccountId: bot.id, reason, error: errorMessage }, "qzone cookies protocol auto refresh skipped: onebot connection transiently unavailable");
+        throw new QZoneProtocolAutoRefreshTransientError(errorMessage);
+      }
       this.qzoneProtocolAutoRefreshFailures.set(bot.id, {
         failedAt: Date.now(),
         error: errorMessage,
@@ -1015,8 +1668,52 @@ export class OneBotRuntime {
           cooldownMs: qzoneProtocolAutoRefreshFailureCooldownMs,
         },
       });
+      // Bot 异常通知：登录态失效且自动刷新失败时邮件通知管理员
+      void this.sendBotAlertEmail(bot, reason, errorMessage).catch((dispatchError) => {
+        this.logger.warn({ error: dispatchError, botId: bot.id }, "failed to dispatch bot alert email");
+      });
       throw error;
     }
+  }
+
+  private async sendBotAlertEmail(
+    bot: { id: string; tenantId: string; displayName: string | null; qqUin: bigint },
+    reason: string,
+    error: string,
+    rule: BotAlertRule = "login",
+    hint?: string,
+    guard?: () => boolean,
+  ): Promise<boolean> {
+    const { readTenantPluginConfig } = await import("../lib/tenant-plugin-config");
+    const { sendBotAlertEmail: sendEmail, formatBotAlertEmail } = await import("../lib/bot-alert-email");
+    const pluginConfig = await readTenantPluginConfig(prisma, bot.tenantId);
+    const alertConfig = pluginConfig.botAlert;
+    if (!alertConfig.enabled || alertConfig.toEmails.length === 0) {
+      return false;
+    }
+    // 掉线通知单独受开关控制：有的墙只关心登录态失效，不想收重连抖动。
+    if (rule === "disconnect" && !alertConfig.notifyOnDisconnect) {
+      return false;
+    }
+    const tenant = await prisma.tenant.findUnique({ where: { id: bot.tenantId }, select: { name: true } });
+    const email = formatBotAlertEmail({
+      tenantName: tenant?.name ?? "未知校园墙",
+      botName: bot.displayName || `QQ ${bot.qqUin}`,
+      botQqUin: bot.qqUin.toString(),
+      reason,
+      error,
+      ...(hint ? { hint } : {}),
+    });
+    // 到这里所有 await 都结束了：此刻再复核一次运行态，状态已变就放弃，不占冷却。
+    if (guard && !guard()) {
+      return false;
+    }
+    const result = await sendEmail(alertConfig, email);
+    if (!result.ok) {
+      this.logger.warn({ error: result.error, botId: bot.id }, "failed to send bot alert email");
+      return false;
+    }
+    return true;
   }
 
   private async notifyQZoneCookiesAutoRefreshed(botAccountId: string, reason: string, cookieCount: number, healthMessage: string | null) {
@@ -1028,7 +1725,7 @@ export class OneBotRuntime {
     if (!bot || !bot.reviewGroupId) {
       return;
     }
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     await this.sendGroupMessage(
       bot.qqUin.toString(),
       bot.reviewGroupId,
@@ -1532,13 +2229,152 @@ export class OneBotRuntime {
     });
   }
 
+  private resolveActionFailure(response: OneBotActionResponse, action: string): Error | null {
+    if (response.status && response.status !== "ok") {
+      return new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 执行失败`, 502);
+    }
+    if (typeof response.retcode === "number" && response.retcode !== 0) {
+      return new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 返回 ${response.retcode}`, 502);
+    }
+    return null;
+  }
+
   /**
-   * Sends a private message to a user via the first online, enabled bot of the
-   * tenant that succeeds. Returns true if delivered. Used by the followed-post
-   * comment digest scheduler so a user with multiple walls/bots only gets one
-   * copy of each digest instead of one per bot.
+   * 发送私聊消息到指定租户/墙号绑定的 OneBot socket。
+   * 发送与 ACK 阶段独立于租约事务：事务失败不会把可能已送达的消息误报为 failed，
+   * 避免调用方切换到其它 bot 重复发送。
    */
-  async sendPrivateMessageViaTenantBots(tenantId: string, userQqUin: string | bigint, message: string): Promise<boolean> {
+  private async sendPrivateMessageViaBoundBot(
+    tenantId: string,
+    botAccountId: string,
+    botQqUin: string,
+    userQqUin: string | bigint,
+    message: string,
+  ): Promise<"delivered" | "unknown" | "failed"> {
+    const connection = this.findConnection(botQqUin, { tenantId, botAccountId });
+    if (!connection) {
+      return "failed";
+    }
+    let tenantActive = false;
+    try {
+      tenantActive = await this.ensureConnectionTenantActive(connection);
+    } catch (error) {
+      this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "failed to verify tenant activity before sending private message");
+      return "failed";
+    }
+    if (!tenantActive) {
+      return "failed";
+    }
+    if (
+      !this.connections.has(connection)
+      || connection.socket.readyState !== 1
+      || !this.interactionFence.isCurrent(connection.permit)
+    ) {
+      return "failed";
+    }
+
+    const action = "send_private_msg";
+    const echo = `campux:${crypto.randomUUID()}`;
+    const payload = {
+      action,
+      params: {
+        user_id: Number(userQqUin),
+        message,
+      },
+      echo,
+    };
+    let phase: "prepared" | "sent" | "acked" | "send_failed" = "prepared";
+    let acknowledged: OneBotActionResponse | null = null;
+    // 阶段在 Promise 回调中更新，使用函数读取避免 TS 控制流把闭包内赋值误判为未发生。
+    const currentPhase = (): string => phase;
+
+    try {
+      const leased = await runWithActiveTenantLease(prisma, connection.tenantId, async () => {
+        return new Promise<OneBotActionResponse>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.pendingActions.delete(echo);
+            reject(new OneBotActionTimeoutError(`OneBot 动作 ${action} 等待响应超时`));
+          }, 8_000);
+          this.pendingActions.set(echo, {
+            tenantId: connection.tenantId,
+            permit: connection.permit,
+            connection,
+            resolve: (value: unknown) => {
+              acknowledged = value as OneBotActionResponse;
+              phase = "acked";
+              resolve(value as OneBotActionResponse);
+            },
+            reject,
+            timer,
+          });
+          try {
+            connection.socket.send(JSON.stringify(payload), (error) => {
+              if (error) {
+                phase = "send_failed";
+                clearTimeout(timer);
+                this.pendingActions.delete(echo);
+                reject(error);
+              }
+            });
+            if (phase !== "send_failed") {
+              phase = "sent";
+            }
+          } catch (error) {
+            phase = "send_failed";
+            clearTimeout(timer);
+            this.pendingActions.delete(echo);
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+      });
+      if (!leased.active) {
+        // 租约未执行回调，确认发送尚未开始。
+        return "failed";
+      }
+      const response = acknowledged ?? leased.value;
+      const failure = this.resolveActionFailure(response, action);
+      if (failure) {
+        this.logger.warn({ error: failure, botAccountId, botQqUin, tenantId }, "OneBot private message rejected");
+        return "failed";
+      }
+      return "delivered";
+    } catch (error) {
+      if (acknowledged) {
+        const failure = this.resolveActionFailure(acknowledged, action);
+        if (failure) {
+          this.logger.warn({ error: failure, botAccountId, botQqUin, tenantId }, "OneBot private message rejected");
+          return "failed";
+        }
+        // 已收到 OneBot ACK，仅租约事务提交失败：消息已经送达。
+        this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "private message lease failed after acknowledgement");
+        return "delivered";
+      }
+      if (currentPhase() === "sent") {
+        const pending = this.pendingActions.get(echo);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingActions.delete(echo);
+        }
+        this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "private message delivery uncertain after dispatch");
+        return "unknown";
+      }
+      this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "failed to send private message via tenant bot");
+      return "failed";
+    }
+  }
+
+  /**
+   * Sends a private message via the first online, enabled bot of the tenant
+   * (excluding an already-tried bot when requested). Returns delivery status:
+   * `unknown` means the request may have reached the recipient (timeout/disconnect
+   * after send) and callers must not retry through another bot.
+   */
+  async sendPrivateMessageViaTenantBots(
+    tenantId: string,
+    userQqUin: string | bigint,
+    message: string,
+    excludeBotAccountId?: string,
+  ): Promise<"delivered" | "unknown" | "failed"> {
     const bots = await prisma.botAccount.findMany({
       where: {
         tenantId,
@@ -1549,33 +2385,74 @@ export class OneBotRuntime {
       },
     });
     for (const bot of bots) {
+      if (excludeBotAccountId && bot.id === excludeBotAccountId) {
+        continue;
+      }
       const status = this.getBotConnectionStatus(bot.qqUin.toString(), bot.id);
       if (!status.online) {
         continue;
       }
-      try {
-        await this.sendPrivateMessage(bot.qqUin.toString(), userQqUin, message);
-        return true;
-      } catch (error) {
-        this.logger.warn({ error, botQqUin: bot.qqUin.toString(), tenantId }, "failed to send private message via tenant bot");
+      const outcome = await this.sendPrivateMessageViaBoundBot(tenantId, bot.id, bot.qqUin.toString(), userQqUin, message);
+      if (outcome === "delivered" || outcome === "unknown") {
+        return outcome;
       }
     }
-    return false;
+    return "failed";
+  }
+
+  /**
+   * Sends a private message via a specific tenant bot account when it is online.
+   * Does not scan other bots itself; callers own fallback so the already-tried
+   * bot is not attempted twice.
+   */
+  async sendPrivateMessageViaTenantBotAccount(
+    tenantId: string,
+    botAccountId: string,
+    userQqUin: string | bigint,
+    message: string,
+  ): Promise<"delivered" | "unknown" | "failed"> {
+    let bot;
+    try {
+      bot = await prisma.botAccount.findFirst({
+        where: {
+          id: botAccountId,
+          tenantId,
+          enabled: true,
+        },
+      });
+    } catch (error) {
+      this.logger.warn({ error, botAccountId, tenantId }, "failed to look up preferred tenant bot for private message");
+      return "failed";
+    }
+    if (!bot) {
+      return "failed";
+    }
+    return this.sendPrivateMessageViaBoundBot(tenantId, bot.id, bot.qqUin.toString(), userQqUin, message);
   }
 
   async sendGroupMessage(botQqUin: string, groupId: string | bigint, message: unknown) {
-    await this.callAction(botQqUin, "send_group_msg", {
+    const data = await this.callAction(botQqUin, "send_group_msg", {
       group_id: Number(groupId),
       message,
     });
+    return this.extractMessageId(data);
   }
 
-  async sendTenantReviewNotification(tenantId: string, message: unknown) {
-    const bot = await this.findTenantReviewNotificationBot(tenantId);
-    if (!bot) {
-      return;
+  async sendTenantReviewNotification(tenantId: string, message: unknown): Promise<{ ok: boolean; messageId: string | null }> {
+    try {
+      const bot = await this.findTenantReviewNotificationBot(tenantId);
+      if (!bot) {
+        return { ok: false, messageId: null };
+      }
+      const messageId = await this.sendGroupMessage(bot.qqUin.toString(), bot.reviewGroupId!, message);
+      return { ok: true, messageId };
+    } catch (error) {
+      this.logger.warn(
+        { error, tenantId },
+        "failed to send tenant review notification",
+      );
+      return { ok: false, messageId: null };
     }
-    await this.sendBotReviewGroupMessage(bot, message, "failed to send tenant review notification");
   }
 
   private async findTenantReviewNotificationBot(tenantId: string) {
@@ -1596,14 +2473,11 @@ export class OneBotRuntime {
   }
 
   private async sendBotReviewGroupMessage(
-    bot: { platform?: string; qqUin: bigint; officialAppId?: string | null; officialAppSecret?: Prisma.JsonValue | null; displayName?: string; reviewGroupId: string | null },
+    bot: { platform?: string; qqUin: bigint; displayName?: string; reviewGroupId: string | null },
     message: unknown,
     logMessage: string,
   ) {
     if (!bot.reviewGroupId) {
-      return;
-    }
-    if (bot.platform === "official_qq") {
       return;
     }
     await this.sendGroupMessage(bot.qqUin.toString(), bot.reviewGroupId, message).catch((error) => {
@@ -1616,21 +2490,38 @@ export class OneBotRuntime {
       return;
     }
     this.reviewQueueReminderRunning = true;
-    const sentAt = new Date();
     try {
-      const reminders = await collectOverdueReviewReminders(prisma, sentAt);
+      // 收集阶段已完成原子认领；返回的每条 reminder 只含本扫描认领成功的稿件和唯一 claimToken。
+      const reminders = await collectOverdueReviewReminders(prisma, new Date());
       for (const reminder of reminders) {
         if (!reminder.bot.reviewGroupId) {
           continue;
         }
+        let delivered = false;
         try {
           for (const message of reminder.messageChunks) {
             await this.sendGroupMessage(reminder.bot.qqUin.toString(), reminder.bot.reviewGroupId, message);
           }
+          delivered = true;
         } catch (error) {
           this.logger.warn(
             { error, tenantId: reminder.bot.tenantId, botQqUin: reminder.bot.qqUin.toString(), groupId: reminder.bot.reviewGroupId },
             "failed to send review queue reminder",
+          );
+        }
+        // 逐条独立结算：某个租户的 commit/release 失败不影响其他条目的发送与释放。
+        try {
+          if (delivered) {
+            // 以实际发送成功的时刻作为下一轮计时起点，避免慢扫描把时间提前。
+            await commitReviewQueueReminderSent(prisma, reminder, new Date());
+          } else {
+            // 发送失败：只清自己 token 的认领，下一轮扫描会重试。
+            await releaseReviewQueueReminderClaim(prisma, reminder);
+          }
+        } catch (error) {
+          this.logger.warn(
+            { error, tenantId: reminder.bot.tenantId, botQqUin: reminder.bot.qqUin.toString(), groupId: reminder.bot.reviewGroupId },
+            delivered ? "failed to commit review queue reminder" : "failed to release review queue reminder claim",
           );
         }
       }
@@ -1642,7 +2533,7 @@ export class OneBotRuntime {
   async callAction(botQqUin: string, action: string, params: Record<string, unknown>, timeoutMs = 8_000) {
     const connection = this.findConnection(botQqUin);
     if (!connection) {
-      throw new BotWorkflowError(`Bot ${botQqUin} 的 OneBot 连接不在线`, 503);
+      throw new OneBotConnectionUnavailableError(`Bot ${botQqUin} 的 OneBot 连接不在线`);
     }
     if (!await this.ensureConnectionTenantActive(connection)) {
       throw new BotWorkflowError("校园墙已暂停或归档", 409);
@@ -1666,7 +2557,7 @@ export class OneBotRuntime {
       return new Promise<OneBotActionResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingActions.delete(echo);
-        reject(new BotWorkflowError(`OneBot 动作 ${action} 等待响应超时`, 504));
+        reject(new OneBotActionTimeoutError(`OneBot 动作 ${action} 等待响应超时`));
       }, timeoutMs);
       this.pendingActions.set(echo, {
         tenantId: connection.tenantId,
@@ -1689,12 +2580,9 @@ export class OneBotRuntime {
       throw new BotWorkflowError("校园墙已暂停或归档", 409);
     }
     const response = leased.value;
-
-    if (response.status && response.status !== "ok") {
-      throw new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 执行失败`, 502);
-    }
-    if (typeof response.retcode === "number" && response.retcode !== 0) {
-      throw new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 返回 ${response.retcode}`, 502);
+    const failure = this.resolveActionFailure(response, action);
+    if (failure) {
+      throw failure;
     }
 
     return response.data;
@@ -1743,9 +2631,14 @@ export class OneBotRuntime {
     }
     const bot = await prisma.botAccount.findUnique({
       where: { id: connection.botAccountId },
-      select: { reviewGroupId: true },
+      select: { reviewGroupId: true, privateForwardGroupId: true },
     });
-    if (!shouldPersistBotMessageEvent(messageEvent as BotInboxMessageEvent, bot?.reviewGroupId)) {
+    // 独立私聊转发群只让回复指令进收件箱，群聊和审核操作仍按审核群配置过滤。
+    const forwardGroupId = bot && resolvePrivateForwardGroupId(bot);
+    const isForwardReply = messageEvent.message_type === "group"
+      && forwardGroupId && normalizeId(messageEvent.group_id) === forwardGroupId
+      && parseReviewGroupCommand(extractPlainText(messageEvent), Boolean(connection.selfId && isMentioningBot(messageEvent, connection.selfId)))?.name === "回复";
+    if (!isForwardReply && !shouldPersistBotMessageEvent(messageEvent as BotInboxMessageEvent, bot?.reviewGroupId)) {
       return;
     }
     await enqueueBotMessageInbox({
@@ -2019,6 +2912,19 @@ export class OneBotRuntime {
       const privatePostAiEnabled = isPrivatePostAiIntakeActive(privatePostAiConfigured, aiSettings.mode === "llm" && aiSettings.apiKeyConfigured);
       const privatePostAggregateDelaySeconds = Math.max(0, Math.min(120, Math.trunc(aiSettings.rules.privatePostAggregateDelaySeconds ?? 8)));
       const extraKeywords = aiSettings.rules.postTriggerKeywords;
+      const privatePostKeywords = normalizePrivatePostKeywords(aiSettings.rules.privatePostKeywords);
+      const keywordMatches = matchPrivatePostKeywords(plainText, privatePostKeywords);
+      const findKeyword = (...names: PrivatePostKeywordName[]) => findPrivatePostKeywordMatch(keywordMatches, ...names);
+      // 管理员替换或清空某组词后，只接受该组配置的词和显式指令。默认词表兼容旧版自然表达。
+      const allowAliases = (group: PrivatePostKeywordName) => shouldRunPrivatePostKeywordCommand(
+        privatePostAiEnabled, plainText, group, privatePostKeywords,
+      );
+      const cancel = findKeyword("cancel") || (allowAliases("cancel") && isPrivatePostCancelText(plainText));
+      const undo = findKeyword("undo") || (allowAliases("undo") && isPrivatePostUndoText(plainText));
+      const finish = findKeyword("finish") || (allowAliases("finish") && isPrivatePostFinishText(plainText));
+      const modeKeyword = findKeyword("anonymous", "realname");
+      const mode = modeKeyword ? { anonymous: modeKeyword.name === "anonymous" } : parsePrivatePostModeText(plainText);
+      const selectedMode = mode && (modeKeyword || allowAliases(mode.anonymous ? "anonymous" : "realname")) ? mode : null;
 
       const draftKey = this.getPrivatePostDraftKey(botQqUin, userQqUin);
       const existingPendingPublishMode = this.privatePostPendingPublishModes.get(draftKey);
@@ -2029,6 +2935,13 @@ export class OneBotRuntime {
         existingPendingPublishMode || existingPendingMode || existingPendingConfirm || existingDraft,
       );
       const privateCommand = parsePrivateCommand(plainText);
+      const numberedCommand = parsePostRecallOrCancelCommand(plainText);
+      const managementCommand = parsePrivatePostManagementCommand(plainText);
+      const keywordStart = findKeyword("start");
+      const explicitStart = allowAliases("start")
+        ? parsePrivatePostStartText(plainText, { extraKeywords, aiIntakeEnabled: privatePostAiEnabled })
+        : null;
+      const startBody = explicitStart ?? (keywordStart?.name === "start" ? keywordStart.body : null);
       let registrationNotice: string | null = null;
 
       // 投稿流程外的全局指令：仅在无活跃草稿时处理，避免重复进入或打断当前投稿。
@@ -2039,10 +2952,10 @@ export class OneBotRuntime {
             return;
           }
           const loginUrl = await this.resolveCampuxLoginUrl(bot.tenantId);
-          const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
+          const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
           const registrationNotice = formatFirstPrivateMessageRegistrationNotice(execution.result, loginUrl, stylishEnabled);
           const message = registrationNotice
-            ? appendPrivateAutoReply(registrationNotice, formatConfiguredPrivateHelp(bot.userMessageReply, stylishEnabled)) ?? registrationNotice
+            ? appendPrivateAutoReply(registrationNotice, formatConfiguredPrivateHelp(bot.userMessageReply, stylishEnabled, privatePostKeywords)) ?? registrationNotice
             : formatRegisterAlready(loginUrl, stylishEnabled);
           await this.sendPrivateMessage(botQqUin, userQqUin, message);
           return;
@@ -2050,12 +2963,12 @@ export class OneBotRuntime {
 
         const postableImageCount = countOneBotPostableImages(event.message);
         registrationNotice = shouldAutoRegisterPrivateMessage(plainText, postableImageCount)
-          ? await this.ensurePrivatePostRegistration({ bot, botQqUin, userQqUin, event })
+          ? await this.ensurePrivatePostRegistration({ bot, botQqUin, userQqUin, event, privatePostKeywords })
           : null;
 
         if (isPrivateHelpCommandText(plainText)) {
-          const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
-          const commandHelp = formatPrivateCommandHelp(stylishEnabled);
+          const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
+          const commandHelp = formatPrivateCommandHelp(stylishEnabled, privatePostKeywords);
           await this.sendPrivateMessage(
             botQqUin,
             userQqUin,
@@ -2064,10 +2977,6 @@ export class OneBotRuntime {
           return;
         }
 
-        const startBody = parsePrivatePostStartText(plainText, {
-          extraKeywords,
-          aiIntakeEnabled: privatePostAiEnabled,
-        });
         if (startBody !== null) {
           const startMode = parsePrivatePostStartModeText(plainText);
           this.clearPrivatePostAggregateBuffer(draftKey);
@@ -2095,7 +3004,6 @@ export class OneBotRuntime {
           await this.sendPrivateMessage(botQqUin, userQqUin, registrationNotice);
         }
 
-        const managementCommand = parsePrivatePostManagementCommand(plainText);
         if (managementCommand?.name === "history") {
           await this.sendPrivatePostHistory(bot, botQqUin, userQqUin);
           return;
@@ -2104,13 +3012,16 @@ export class OneBotRuntime {
           await this.sendPrivatePostWithdrawPrompt(bot, botQqUin, userQqUin);
           return;
         }
-        if (managementCommand?.name === "withdraw") {
-          await this.handlePrivatePostWithdrawal({
+        const withdrawal = numberedCommand ?? (managementCommand?.name === "withdraw" ? managementCommand : null);
+        if (withdrawal) {
+          this.clearPrivatePostAggregateBuffer(draftKey);
+          await this.handlePrivatePostRecallOrCancel({
             bot,
             botQqUin,
             userQqUin,
-            displayId: managementCommand.displayId,
-            reason: managementCommand.reason,
+            action: "action" in withdrawal ? withdrawal.action : "withdraw",
+            displayId: withdrawal.displayId,
+            reason: withdrawal.reason ?? "",
           });
           return;
         }
@@ -2126,20 +3037,20 @@ export class OneBotRuntime {
           if (!reset.shouldAnnounce) {
             return;
           }
-          const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
+          const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
           await this.sendPrivateMessage(botQqUin, userQqUin, formatResetPassword(reset.result.password, stylishEnabled));
           return;
         }
-      } else if (!isPrivatePostUndoText(plainText) && !isPrivatePostCancelText(plainText) && !isPrivatePostFinishText(plainText) && !isPrivatePostEditText(plainText)) {
-        // 流程内忽略流程外指令（投稿/帮助/注册/重置密码/稿件/撤回编号等）。
-        // 裸「撤回」走流程内 undo，不在此拦截。
-        const startBody = parsePrivatePostStartText(plainText, {
-          extraKeywords,
-          aiIntakeEnabled: privatePostAiEnabled,
-        });
-        const managementCommand = parsePrivatePostManagementCommand(plainText);
-        const isOutOfFlowCommand = startBody !== null
-          || isPrivateHelpCommandText(plainText)
+      } else if (!undo && !cancel && !finish && !selectedMode && !isPrivatePostEditText(plainText)) {
+        // 查看帮助不影响当前草稿。重复触发投稿时提示当前步骤，避免覆盖已有内容。
+        if (isPrivateHelpCommandText(plainText)) {
+          const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
+          await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivateCommandHelp(stylishEnabled, privatePostKeywords));
+          return;
+        }
+        const isOutOfFlowCommand = explicitStart !== null
+          || (keywordStart?.name === "start" && (!keywordStart.body || privateCommand !== null))
+          || numberedCommand !== null
           || privateCommand?.name === "注册账号"
           || privateCommand?.name === "重置密码"
           || managementCommand?.name === "history"
@@ -2171,102 +3082,145 @@ export class OneBotRuntime {
         : undefined;
 
       const semanticAction = resolvePrivatePostSemanticAction(semanticForExistingFlow);
-      if (semanticAction === "cancel") {
-        await this.cancelPrivatePostDraft({
-          bot,
-          botQqUin,
-          userQqUin,
-        });
+      if (semanticAction === "cancel" || (hasActivePrivatePostFlow && cancel)) {
+        await this.withPrivatePostLock(draftKey, () => this.cancelPrivatePostDraft({ bot, botQqUin, userQqUin }));
         return;
       }
-
-      if (shouldRunPrivatePostKeywordCommand(privatePostAiEnabled) && isPrivatePostCancelText(plainText)) {
-        await this.cancelPrivatePostDraft({
-          bot,
-          botQqUin,
-          userQqUin,
-        });
+      if (semanticAction === "undo" || (hasActivePrivatePostFlow && undo)) {
+        await this.withPrivatePostLock(draftKey, () => this.undoPrivatePostDraftEntry({ bot, botQqUin, userQqUin }));
         return;
       }
 
       const pendingConfirm = existingPendingConfirm;
       if (pendingConfirm) {
         if (isPrivatePostEditText(plainText)) {
-          await this.resumePrivatePostDraftFromPendingConfirm({ bot, botQqUin, userQqUin });
+          await this.withPrivatePostLock(draftKey, () => this.resumePrivatePostDraftFromPendingConfirm({ bot, botQqUin, userQqUin }));
           return;
         }
-        if (semanticAction === "undo") {
-          await this.undoPrivatePostDraftEntry({
-            bot,
-            botQqUin,
-            userQqUin,
-          });
-          return;
-        }
-        if (shouldRunPrivatePostKeywordCommand(privatePostAiEnabled) && isPrivatePostUndoText(plainText)) {
-          await this.undoPrivatePostDraftEntry({
-            bot,
-            botQqUin,
-            userQqUin,
-          });
+
+        // 确认时仍可切换身份，无需重新投稿。
+        if (selectedMode) {
+          const { anonymous } = selectedMode;
+          pendingConfirm.anonymous = anonymous;
+          await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostConfirmPrompt(
+            resolvePrivatePostSubmissionText(pendingConfirm.text, pendingConfirm.attachments.length),
+            pendingConfirm.attachments.length,
+            privatePostAiEnabled,
+            anonymous,
+          ));
           return;
         }
 
         const semanticConfirm = privatePostAiEnabled ? shouldConfirmPrivatePostSubmissionFromSemantic(semanticForExistingFlow) : null;
-        const keywordConfirm = shouldRunPrivatePostKeywordCommand(privatePostAiEnabled) ? parsePrivatePostConfirmText(plainText) : null;
-        const confirmation = semanticConfirm ?? keywordConfirm;
-        if (confirmation?.confirmed === true) {
-          await this.submitPrivatePostPendingConfirm({
+        const parsedConfirm = parsePrivatePostConfirmText(plainText);
+        const keywordConfirm = findKeyword("confirm") || (allowAliases("confirm") && (
+          parsedConfirm?.confirmed || isPrivatePostBareConfirmPhrase(plainText)
+        ));
+        if (semanticConfirm?.confirmed ?? keywordConfirm) {
+          // 确认消息里可能还带着正文/图片：先把它们补进稿件再提交，否则会被静默丢掉。
+          const confirmStage = await this.stagePrivatePostAppendContent({
             bot,
             botQqUin,
             userQqUin,
+            event,
+            semantic: semanticForExistingFlow,
+            stripCommandText: true,
+          });
+          if (!confirmStage && countOneBotPostableImages(event.message) > 0) return;
+          await this.withPrivatePostLock(draftKey, async () => {
+            if (confirmStage) {
+              const appended = await this.applyPrivatePostAppendContent({
+                draftKey,
+                bot,
+                botQqUin,
+                userQqUin,
+                target: pendingConfirm,
+                stage: confirmStage,
+              });
+              if (!appended) return;
+            }
+            if (this.privatePostPendingConfirms.get(draftKey) === pendingConfirm) {
+              await this.submitPrivatePostPendingConfirm({ bot, botQqUin, userQqUin });
+            }
           });
           return;
         }
-        if (confirmation?.confirmed === false) {
-          await this.cancelPrivatePostDraft({
+        if (semanticConfirm?.confirmed === false || (allowAliases("cancel") && parsedConfirm?.confirmed === false)) {
+          await this.withPrivatePostLock(draftKey, () => this.cancelPrivatePostDraft({ bot, botQqUin, userQqUin }));
+          return;
+        }
+
+        // 确认阶段收到的正文/图片要真的补进稿件：旧实现只重发同一条确认提示，
+        // 用户按提示补正文时会被反复要求「确认」，形成死循环。
+        const imageSegmentsInMessage = extractOneBotImageSegments(event.message);
+        const imageSegmentCount = imageSegmentsInMessage.length;
+        // OneBot 会重投未确认的消息：同一 message_id（或同正文+同图）只合并一次，避免重复追加。
+        const messageId = event.message_id === undefined || event.message_id === null
+          ? this.buildPrivatePostAppendFingerprint(plainText, imageSegmentsInMessage)
+          : String(event.message_id);
+        if (shouldAppendPrivatePostContentWhileAwaitingConfirmation({
+          text: plainText,
+          imageCount: imageSegmentCount,
+          aiIntakeEnabled: privatePostAiEnabled,
+          semantic: semanticForExistingFlow,
+        })) {
+          // 附件上传在锁外完成（慢操作不阻塞 #确认/#取消），
+          // 去重判定与写入再一起进临界区，避免并发重投同时通过检查。
+          const stage = await this.stagePrivatePostAppendContent({
             bot,
             botQqUin,
             userQqUin,
+            event,
+            semantic: semanticForExistingFlow,
           });
+          const appended = stage
+            ? await this.withPrivatePostLock(draftKey, async () => {
+              const appendedMessageIds = this.privatePostAppendedMessageIds.get(draftKey);
+              if (messageId && appendedMessageIds?.has(messageId)) {
+                if (stage.staged) await this.clearStagedPrivatePostAttachments(stage.staged.uploadedKeys);
+                return "duplicate" as const;
+              }
+              const ok = await this.applyPrivatePostAppendContent({
+                draftKey,
+                bot,
+                botQqUin,
+                userQqUin,
+                target: pendingConfirm,
+                stage,
+              });
+              if (ok && messageId) {
+                const ids = appendedMessageIds ?? new Set<string>();
+                ids.add(messageId);
+                this.privatePostAppendedMessageIds.set(draftKey, ids);
+              }
+              return ok;
+            })
+            : false;
+          if (appended === "duplicate") {
+            return;
+          }
+          // 追加失败（超长/上传失败）时 appendPrivatePostContent 已自行提示，不再重复确认提示。
+          if (appended) {
+            await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostConfirmAppendAck(
+              pendingConfirm.text,
+              pendingConfirm.attachments.length,
+              privatePostAiEnabled,
+            ));
+          }
           return;
         }
-
-        const hasImageContent = extractOneBotImageSegments(event.message).length > 0;
-        const hasTextContent = plainText.length > 0;
-        const shouldAppendContent = hasImageContent || (hasTextContent && (!privatePostAiEnabled || shouldAppendPrivatePostContentForSemantic(semanticForExistingFlow)));
-        const appended = shouldAppendContent
-          ? await this.appendPrivatePostContent({ bot, botQqUin, userQqUin, event, target: pendingConfirm, semantic: semanticForExistingFlow })
-          : false;
-        const previewText = resolvePrivatePostSubmissionText(pendingConfirm.text, pendingConfirm.attachments.length);
-        await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostConfirmPrompt(previewText, pendingConfirm.attachments.length, pendingConfirm.aiIntakeEnabled));
-        if (!appended) {
-          return;
-        }
-        return;
-      }
-
-      if (semanticAction === "undo") {
-        await this.undoPrivatePostDraftEntry({
-          bot,
-          botQqUin,
-          userQqUin,
-        });
-        return;
-      }
-
-      if (shouldRunPrivatePostKeywordCommand(privatePostAiEnabled) && isPrivatePostUndoText(plainText)) {
-        await this.undoPrivatePostDraftEntry({
-          bot,
-          botQqUin,
-          userQqUin,
-        });
+        await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostConfirmPrompt(
+          resolvePrivatePostSubmissionText(pendingConfirm.text, pendingConfirm.attachments.length),
+          pendingConfirm.attachments.length,
+          privatePostAiEnabled,
+          pendingConfirm.anonymous,
+        ));
         return;
       }
 
       const pendingPublishMode = existingPendingPublishMode;
       if (pendingPublishMode) {
-        const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+        const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
         const publishModeSelection = parsePrivatePostPublishModeText(plainText);
         if (publishModeSelection) {
           await this.selectPrivatePostPublishMode({
@@ -2281,8 +3235,13 @@ export class OneBotRuntime {
         const hasImageContent = extractOneBotImageSegments(event.message).length > 0;
         const hasTextContent = plainText.length > 0;
         const shouldAppendContent = hasImageContent || (hasTextContent && (!privatePostAiEnabled || shouldAppendPrivatePostContentForSemantic(semanticForExistingFlow)));
-        const appended = shouldAppendContent
-          ? await this.appendPrivatePostContent({ bot, botQqUin, userQqUin, event, target: pendingPublishMode, semantic: semanticForExistingFlow })
+        const stage = shouldAppendContent
+          ? await this.stagePrivatePostAppendContent({ bot, botQqUin, userQqUin, event, semantic: semanticForExistingFlow })
+          : null;
+        const appended = stage
+          ? await this.withPrivatePostLock(draftKey, () => this.applyPrivatePostAppendContent({
+            draftKey, bot, botQqUin, userQqUin, target: pendingPublishMode, stage,
+          }))
           : false;
         const prompt = formatPrivatePostPublishModePrompt(privateStylishEnabled);
         await this.sendPrivateMessage(botQqUin, userQqUin, appended ? `内容已保存。\n${prompt}` : prompt);
@@ -2291,53 +3250,35 @@ export class OneBotRuntime {
 
       const pendingMode = existingPendingMode;
       if (pendingMode) {
-        const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+        const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
         const semantic = semanticForExistingFlow;
-        const semanticModeSelection = resolvePrivatePostModeSelectionFromSemantic(semantic);
-        if (semanticModeSelection !== null) {
-          await this.selectPrivatePostMode({
-            bot,
-            botQqUin,
-            userQqUin,
-            anonymous: semanticModeSelection.anonymous,
-          });
+        const selection = selectedMode ?? resolvePrivatePostModeSelectionFromSemantic(semantic);
+        if (selection) {
+          await this.selectPrivatePostMode({ bot, botQqUin, userQqUin, anonymous: selection.anonymous });
           return;
         }
-
-        if (semanticAction === "submit") {
+        if (semanticAction === "submit" || finish) {
           await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostModePrompt(privateStylishEnabled, pendingMode.aiIntakeEnabled === true));
           return;
-        }
-        if (shouldRunPrivatePostKeywordCommand(privatePostAiEnabled) && isPrivatePostFinishText(plainText)) {
-          await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostModePrompt(privateStylishEnabled, pendingMode.aiIntakeEnabled === true));
-          return;
-        }
-
-        if (shouldRunPrivatePostKeywordCommand(privatePostAiEnabled)) {
-          const selection = parsePrivatePostModeText(plainText);
-          if (selection) {
-            await this.selectPrivatePostMode({
-              bot,
-              botQqUin,
-              userQqUin,
-              anonymous: selection.anonymous,
-            });
-            return;
-          }
         }
 
         const hasImageContent = extractOneBotImageSegments(event.message).length > 0;
         const hasTextContent = plainText.length > 0;
         const shouldAppendContent = hasImageContent || (hasTextContent && (!privatePostAiEnabled || shouldAppendPrivatePostContentForSemantic(semantic)));
-        const appended = shouldAppendContent
-          ? await this.appendPrivatePostContent({ bot, botQqUin, userQqUin, event, target: pendingMode, semantic })
+        const stage = shouldAppendContent
+          ? await this.stagePrivatePostAppendContent({ bot, botQqUin, userQqUin, event, semantic })
+          : null;
+        const appended = stage
+          ? await this.withPrivatePostLock(draftKey, () => this.applyPrivatePostAppendContent({
+            draftKey, bot, botQqUin, userQqUin, target: pendingMode, stage,
+          }))
           : false;
         const modePrompt = formatPrivatePostModePrompt(privateStylishEnabled, pendingMode.aiIntakeEnabled === true);
         await this.sendPrivateMessage(botQqUin, userQqUin, appended ? `内容已保存。\n${modePrompt}` : modePrompt);
         return;
       }
 
-      if (shouldRunPrivatePostKeywordCommand(privatePostAiEnabled) && isPrivatePostFinishText(plainText)) {
+      if (existingDraft && (finish || findKeyword("confirm"))) {
         await this.requestPrivatePostSubmitConfirmation({
           bot,
           botQqUin,
@@ -2350,6 +3291,16 @@ export class OneBotRuntime {
       if (draft) {
         const semantic = semanticForExistingFlow;
 
+        // 关键词版匿名/实名：写入草稿并回执，不打断正在编辑的正文。
+        if (selectedMode) {
+          const { anonymous } = selectedMode;
+          draft.anonymous = anonymous;
+          draft.updatedAt = Date.now();
+          const modeStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
+          await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostModeSelected(anonymous, modeStylishEnabled));
+          return;
+        }
+
         if (semantic?.intent === "post" && semantic.anonymous !== null) {
           draft.anonymous = semantic.anonymous;
         }
@@ -2361,8 +3312,18 @@ export class OneBotRuntime {
         }
 
         const shouldAppendContent = shouldAppendPrivatePostContentForSemantic(semantic);
-        const appended = shouldAppendContent
-          ? await this.appendPrivatePostContent({ bot, botQqUin, userQqUin, event, target: draft, semantic })
+        const draftStage = shouldAppendContent
+          ? await this.stagePrivatePostAppendContent({ bot, botQqUin, userQqUin, event, semantic })
+          : null;
+        const appended = draftStage
+          ? await this.withPrivatePostLock(draftKey, () => this.applyPrivatePostAppendContent({
+            draftKey,
+            bot,
+            botQqUin,
+            userQqUin,
+            target: draft,
+            stage: draftStage,
+          }))
           : false;
         if (shouldSubmitBySemantic) {
           await this.requestPrivatePostSubmitConfirmation({
@@ -2373,7 +3334,7 @@ export class OneBotRuntime {
           return;
         }
         if (appended) {
-          const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+          const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
           await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostAppendAck(privateStylishEnabled));
           return;
         }
@@ -2404,7 +3365,6 @@ export class OneBotRuntime {
             logger: this.logger,
           });
           if (semantic.intent === "post" && semantic.confidence >= 0.55 && (semantic.text || extractOneBotImageSegments(event.message).length > 0)) {
-            const registrationNotice = await this.ensurePrivatePostRegistration({ bot, botQqUin, userQqUin, event });
             await this.startPrivatePostDraft({
               bot,
               botQqUin,
@@ -2413,15 +3373,9 @@ export class OneBotRuntime {
               body: semantic.text || plainText,
               semantic,
               aiIntakeEnabled: true,
-              registrationNotice,
             });
             return;
           }
-        }
-
-// 跳过好友请求等系统消息，不转发
-        if (this.isSkippablePrivateMessage(plainText || event.raw_message || "")) {
-          return;
         }
 
         // 跳过 "我是<昵称>" 的自我介绍消息
@@ -2432,8 +3386,8 @@ export class OneBotRuntime {
 
         const isStickerOnly = this.isStickerOnlyMessage(event);
 
-        // 非投稿、非命令消息：缓存到缓冲区，1 分钟无新消息后合并转发到审核群
-        if (bot.reviewGroupId) {
+        // 非投稿、非命令消息：缓存到缓冲区，1 分钟无新消息后合并转发到配置的转发群
+        if (resolvePrivateForwardGroupId(bot)) {
           this.bufferPrivateForwardMessage({
             bot,
             botQqUin,
@@ -2451,14 +3405,15 @@ export class OneBotRuntime {
 
         // 保留原有自动回复
         if (!registrationNotice && this.shouldSendPrivateAutoReply(bot.id, userQqUin, bot.userMessageReplyCooldownSeconds)) {
-          const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
-          await this.sendPrivateMessage(botQqUin, userQqUin, formatConfiguredPrivateHelp(bot.userMessageReply, stylishEnabled)).catch(() => undefined);
+          const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
+          await this.sendPrivateMessage(botQqUin, userQqUin, formatConfiguredPrivateHelp(bot.userMessageReply, stylishEnabled, privatePostKeywords)).catch(() => undefined);
         }
         return;
       }
-      const generalStylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
-      await this.sendPrivateMessage(botQqUin, userQqUin, formatConfiguredPrivateHelp(bot.userMessageReply, generalStylishEnabled));
+      const generalStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
+      await this.sendPrivateMessage(botQqUin, userQqUin, formatConfiguredPrivateHelp(bot.userMessageReply, generalStylishEnabled, privatePostKeywords));
     } catch (error) {
+      this.logger.warn({ error }, "private message handler failed");
       await this.sendPrivateMessage(botQqUin, userQqUin, toErrorMessage(error)).catch(() => undefined);
       // Let the persistent inbox apply its retry/backoff policy. The user-facing
       // error reply above is best-effort and must not turn a failed event into a
@@ -2469,6 +3424,150 @@ export class OneBotRuntime {
 
   private getPrivatePostDraftKey(botQqUin: string, userQqUin: string) {
     return `${botQqUin}:${userQqUin}`;
+  }
+
+  private async handlePrivatePostRecallOrCancel({
+    bot,
+    botQqUin,
+    userQqUin,
+    action,
+    displayId,
+    reason,
+  }: {
+    bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null };
+    botQqUin: string;
+    userQqUin: string;
+    action: "cancel" | "recall" | "withdraw";
+    displayId: number;
+    reason: string;
+  }) {
+    try {
+      // 与其它私聊投稿操作一致：校验本墙成员、submitter 角色与封禁状态
+      const { operator: user } = await this.ensurePrivatePostingAllowed(bot.tenantId, userQqUin);
+      const post = await prisma.post.findFirst({
+        where: { tenantId: bot.tenantId, displayId, authorId: user.id },
+      });
+      if (!post) {
+        await this.sendPrivateMessage(botQqUin, userQqUin, `未找到你名下的稿件 #${displayId}。`);
+        return;
+      }
+
+      if (reason.length > 500) {
+        await this.sendPrivateMessage(botQqUin, userQqUin, "撤回理由不能超过 500 字");
+        return;
+      }
+      if (action === "cancel" || (action === "withdraw" && post.status === "pending_approval")) {
+        if (post.status !== "pending_approval") {
+          await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 当前不是待审核状态，无法取消。`);
+          return;
+        }
+        const result = await runWithActiveTenantLease(prisma, bot.tenantId, async (transaction) => {
+          // 事务内按期望状态条件更新，避免与审核/发布并发时覆盖状态
+          const updated = await transaction.post.updateMany({
+            where: { id: post.id, status: "pending_approval" },
+            data: { status: "cancelled" },
+          });
+          if (updated.count > 0) {
+            await transaction.postLog.create({
+              data: {
+                tenantId: bot.tenantId,
+                postId: post.id,
+                actorId: user.id,
+                oldStatus: "pending_approval",
+                newStatus: "cancelled",
+                comment: reason ? `用户取消：${reason}` : "用户取消",
+              },
+            });
+          }
+          return { id: post.id, count: updated.count };
+        });
+        if (!result.active) throw new BotWorkflowError("校园墙已暂停或归档", 409);
+        if (result.value.count === 0) {
+          await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 状态已变化，取消未生效。`);
+          return;
+        }
+        this.notifyPostCancelled(result.value.id).catch((error) => {
+          this.logger.warn({ error, displayId }, "notify post cancelled failed");
+        });
+        await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 已取消。`);
+        return;
+      }
+
+      // recall
+      if (post.status === "pending_recall") {
+        await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 已在撤回审核中。`);
+        return;
+      }
+      if (post.status !== "published") {
+        await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 当前状态为“${formatPrivatePostStatus(post.status)}”，暂不支持撤回。`);
+        return;
+      }
+      // 批量发布的稿件也可以提交申请，由管理员在网页端完成手动撤回。
+      const recallReason = reason || "用户通过机器人申请撤回";
+      const result = await runWithActiveTenantLease(prisma, bot.tenantId, async (transaction) => {
+        // 事务内按期望状态条件更新，避免与审核/撤回流程并发时覆盖状态
+        const updated = await transaction.post.updateMany({
+          where: { id: post.id, status: "published" },
+          data: {
+            status: "pending_recall",
+            recallIgnored: false,
+            recallIgnoredAt: null,
+          },
+        });
+        if (updated.count > 0) {
+          await transaction.postLog.create({
+            data: {
+              tenantId: bot.tenantId,
+              postId: post.id,
+              actorId: user.id,
+              oldStatus: "published",
+              newStatus: "pending_recall",
+              comment: `用户申请撤回：${recallReason}`,
+            },
+          });
+          // 审计与状态变更同事务提交，避免已改状态却缺 post.recall.request 记录
+          await writeAuditLog({
+            tenantId: bot.tenantId,
+            actorId: user.id,
+            action: "post.recall.request",
+            targetType: "post",
+            targetId: post.id,
+            detail: {
+              displayId: post.displayId,
+              reason: recallReason,
+              source: "private_command",
+            },
+          }, transaction);
+        }
+        return { id: post.id, count: updated.count };
+      });
+      if (!result.active) throw new BotWorkflowError("校园墙已暂停或归档", 409);
+      if (result.value.count === 0) {
+        await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 状态已变化，撤回未生效。`);
+        return;
+      }
+      // 已提交：通知/回执/插件副作用失败不得再向用户报“撤回失败”
+      this.notifyPostRecallRequested(result.value.id).catch((error) => {
+        this.logger.warn({ error, displayId }, "notify post recall requested failed");
+      });
+      await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 撤回申请已提交，等待审核。`).catch((error) => {
+        this.logger.warn({ error, displayId }, "recall success message failed after commit");
+      });
+      try {
+        this.pluginEvents?.emit({
+          type: "post:recalled",
+          tenantId: bot.tenantId,
+          postId: post.id,
+        });
+      } catch (error) {
+        this.logger.warn({ error, displayId }, "post:recalled plugin emit failed");
+      }
+      return;
+    } catch (error) {
+      // 只把 BotWorkflowError 的业务文案发给用户，其它错误走通用文案并记日志
+      this.logger.warn({ error, displayId, action }, "private post recall/cancel failed");
+      await this.sendPrivateMessage(botQqUin, userQqUin, toErrorMessage(error)).catch(() => undefined);
+    }
   }
 
   private async resolveCampuxLoginUrl(tenantId: string) {
@@ -2505,7 +3604,9 @@ export class OneBotRuntime {
     botQqUin,
     userQqUin,
     event,
+    privatePostKeywords,
   }: {
+    privatePostKeywords?: PrivatePostKeywords;
     bot: { tenantId: string; userMessageReply: string | null };
     botQqUin: string;
     userQqUin: string;
@@ -2516,10 +3617,10 @@ export class OneBotRuntime {
       return null;
     }
     const loginUrl = await this.resolveCampuxLoginUrl(bot.tenantId);
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     return appendPrivateAutoReply(
       formatPrivatePostAutoRegistrationNotice(execution.result, loginUrl),
-      formatConfiguredPrivateHelp(bot.userMessageReply, stylishEnabled),
+      formatConfiguredPrivateHelp(bot.userMessageReply, stylishEnabled, privatePostKeywords),
     );
   }
 
@@ -2586,110 +3687,6 @@ export class OneBotRuntime {
     }))));
   }
 
-  private async handlePrivatePostWithdrawal({
-    bot,
-    botQqUin,
-    userQqUin,
-    displayId,
-    reason,
-  }: {
-    bot: { tenantId: string };
-    botQqUin: string;
-    userQqUin: string;
-    displayId: number;
-    reason: string | null;
-  }) {
-    const { operator } = await this.ensurePrivatePostingAllowed(bot.tenantId, userQqUin);
-    const post = await prisma.post.findFirst({
-      where: {
-        tenantId: bot.tenantId,
-        authorId: operator.id,
-        displayId,
-      },
-    });
-    if (!post) {
-      throw new BotWorkflowError(`未找到属于您的稿件 #${displayId}`, 404);
-    }
-    const normalizedReason = reason?.trim() || null;
-    if (normalizedReason && normalizedReason.length > 500) {
-      throw new BotWorkflowError("撤回理由不能超过 500 字", 400);
-    }
-
-    if (post.status === "pending_approval") {
-      const updated = await prisma.post.update({
-        where: {
-          id: post.id,
-          status: "pending_approval",
-        },
-        data: {
-          status: "cancelled",
-          logs: {
-            create: {
-              tenantId: bot.tenantId,
-              actorId: operator.id,
-              oldStatus: post.status,
-              newStatus: "cancelled",
-              comment: normalizedReason ? `用户通过机器人取消：${normalizedReason}` : "用户通过机器人取消",
-            },
-          },
-        },
-      });
-      this.notifyPostCancelled(updated.id).catch((error) => {
-        this.logger.warn({ error, postId: updated.id }, "failed to notify post cancellation from private command");
-      });
-      await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 已取消，不再进入审核。`);
-      return;
-    }
-
-    if (post.status === "pending_recall") {
-      await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 已提交撤回申请，请等待管理员处理。`);
-      return;
-    }
-
-    if (post.status !== "published") {
-      await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 当前状态为“${formatPrivatePostStatus(post.status)}”，暂不支持撤回。`);
-      return;
-    }
-
-    const recallReason = normalizedReason || "用户通过机器人申请撤回";
-    const updated = await prisma.post.update({
-      where: {
-        id: post.id,
-        status: "published",
-      },
-      data: {
-        status: "pending_recall",
-        recallIgnored: false,
-        recallIgnoredAt: null,
-        logs: {
-          create: {
-            tenantId: bot.tenantId,
-            actorId: operator.id,
-            oldStatus: post.status,
-            newStatus: "pending_recall",
-            comment: `用户申请撤回：${recallReason}`,
-          },
-        },
-      },
-    });
-    await writeAuditLog({
-      tenantId: bot.tenantId,
-      actorId: operator.id,
-      action: "post.recall.request",
-      targetType: "post",
-      targetId: post.id,
-      detail: {
-        displayId: post.displayId,
-        reason: recallReason,
-        source: "private_command",
-      },
-    });
-    this.notifyPostRecallRequested(updated.id).catch((error) => {
-      this.logger.warn({ error, postId: updated.id }, "failed to notify post recall request from private command");
-    });
-    await this.sendPrivateMessage(botQqUin, userQqUin, `稿件 #${displayId} 的撤回申请已提交，请等待管理员处理。`);
-  }
-
   private async startPrivatePostDraft({
     bot,
     botQqUin,
@@ -2727,6 +3724,7 @@ export class OneBotRuntime {
 
     await this.clearPrivatePostPendingPublishMode(draftKey);
     await this.clearPrivatePostPending(draftKey);
+    await this.clearPrivatePostPendingConfirm(draftKey);
     await this.clearPrivatePostDraft(draftKey);
     if (!this.interactionFence.isCurrent(permit)) {
       await this.clearStagedPrivatePostAttachments(staged.uploadedKeys);
@@ -2746,7 +3744,7 @@ export class OneBotRuntime {
       : initialAnonymous ?? null;
     const publishMode = await readTenantPublishMode(prisma, bot.tenantId);
     const needsPublishModeChoice = publishMode.mode === "accumulate";
-    const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+    const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     const submitAfterModeSelection = shouldSubmitPrivatePostAfterModeSelection(semantic);
 
     if (needsPublishModeChoice) {
@@ -2759,7 +3757,7 @@ export class OneBotRuntime {
         history,
         aiIntakeEnabled,
         initialAnonymous: anonymous,
-        submitAfterModeSelection,
+        submitAfterModeSelection: submitAfterModeSelection || semantic?.shouldSubmit === true,
       });
       await this.sendPrivateMessage(
         botQqUin,
@@ -2769,115 +3767,155 @@ export class OneBotRuntime {
       return;
     }
 
-    if (anonymous !== null) {
-      this.privatePostDrafts.set(draftKey, {
+    if (anonymous === null && submitAfterModeSelection) {
+      this.privatePostPendingModes.set(draftKey, {
         tenantId: bot.tenantId,
         text,
-        anonymous,
-        publishImmediately: false,
         attachments,
         uploadedKeys: staged.uploadedKeys,
         updatedAt: Date.now(),
         history,
         aiIntakeEnabled,
+        publishImmediately: false,
+        submitAfterModeSelection,
       });
-      if (semantic?.shouldSubmit) {
-        await this.requestPrivatePostSubmitConfirmation({ bot, botQqUin, userQqUin, messageSuffix: registrationNotice });
-        return;
-      }
-      await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(formatPrivatePostBodyStart(privateStylishEnabled, aiIntakeEnabled), registrationNotice));
+      const prompt = formatPrivatePostModePrompt(privateStylishEnabled, aiIntakeEnabled);
+      await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(prompt, registrationNotice));
       return;
     }
 
-    this.privatePostPendingModes.set(draftKey, {
+    // 触发投稿后直接开始收稿，不再先追问「匿名还是实名」：绝大多数人下一句就是正文，
+    // 多一步选择只会把人拦下来。默认匿名，随时发「实名/匿名」都能改，确认提示里也会写明。
+    this.privatePostDrafts.set(draftKey, {
       tenantId: bot.tenantId,
       text,
+      anonymous: anonymous ?? true,
       attachments,
       uploadedKeys: staged.uploadedKeys,
       updatedAt: Date.now(),
       history,
       aiIntakeEnabled,
       publishImmediately: false,
-      submitAfterModeSelection,
     });
-
-    const summary = this.formatPrivatePostPendingSummary(text, attachments.length, privateStylishEnabled, aiIntakeEnabled);
-    await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(summary, registrationNotice));
+    if (semantic?.intent === "post" && semantic.shouldSubmit) {
+      await this.requestPrivatePostSubmitConfirmation({ bot, botQqUin, userQqUin, messageSuffix: registrationNotice });
+      return;
+    }
+    const prompt = formatPrivatePostDraftStarted(anonymous ?? true, privateStylishEnabled);
+    await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(prompt, registrationNotice));
   }
 
-  private async appendPrivatePostContent({
+  /** 暂存阶段：附件上传等慢操作不持锁，避免卡住 #确认 / #取消 / #撤回。 */
+  private async stagePrivatePostAppendContent({
     bot,
     botQqUin,
     userQqUin,
     event,
-    target,
     semantic,
+    stripCommandText = false,
   }: {
     bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null };
     botQqUin: string;
     userQqUin: string;
     event: OneBotMessageEvent;
-    target: PrivatePostDraft | PrivatePostPendingPublishMode | PrivatePostPendingMode | PrivatePostPendingConfirm;
     semantic?: PrivatePostSemanticResult | undefined;
+    stripCommandText?: boolean;
   }) {
-    await this.ensurePrivatePostingAllowed(bot.tenantId, userQqUin);
     const permit = this.interactionFence.snapshot(bot.tenantId);
     if (!this.interactionFence.isCurrent(permit)) {
-      return false;
+      return null;
     }
 
-    const rawDraftText = extractOneBotPlainText(event.message, event.raw_message).trim();
-    const draftText = semantic?.intent === "post" ? this.extractSemanticAppendText(target.text, semantic.text) : rawDraftText;
+    const rawText = stripCommandText ? "" : extractOneBotPlainText(event.message, event.raw_message).trim();
     const imageSegments = extractOneBotImageSegments(event.message);
 
-    const currentText = target.history.some((entry) => entry.type === "text") ? target.text : "";
-    if (draftText.length > 0) {
-      const combined = (currentText ? `${currentText}\n${draftText}` : draftText).trim();
-      if (combined.length > 1_000) {
-        await this.sendPrivateMessage(botQqUin, userQqUin, "正文太长了，合并后请控制在 1000 字以内。");
-        return false;
-      }
-    }
-
     let staged: { attachments: PostAttachment[]; uploadedKeys: string[] } | null = null;
-
     if (imageSegments.length > 0) {
       try {
         staged = await this.stagePrivatePostAttachments(bot, event, permit);
       } catch (error) {
+        this.logger.warn({ error }, "stage private post attachments failed");
         await this.sendPrivateMessage(botQqUin, userQqUin, toErrorMessage(error)).catch(() => undefined);
-        return false;
+        return null;
       }
       if (staged.attachments.length === 0) {
         staged = null;
       }
     }
 
-    if (staged) {
-      if (target.attachments.length + staged.attachments.length > 9) {
-        await this.clearStagedPrivatePostAttachments(staged.uploadedKeys);
-        await this.sendPrivateMessage(botQqUin, userQqUin, "图片最多 9 张，请删减后再继续发送。");
+    if (!rawText && !staged) {
+      return null;
+    }
+    return {
+      rawText,
+      semanticText: semantic?.intent === "post" ? semantic.text : "",
+      semanticIsPost: semantic?.intent === "post",
+      staged,
+    };
+  }
+
+  /**
+   * 落盘阶段：必须在 withPrivatePostLock 内调用。
+   * 追加的文本按「当前草稿正文」重新算增量，避免把分析快照里已有的内容再加一遍。
+   */
+  private async applyPrivatePostAppendContent({
+    draftKey,
+    bot,
+    botQqUin,
+    userQqUin,
+    target,
+    stage,
+  }: {
+    draftKey: string;
+    bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null };
+    botQqUin: string;
+    userQqUin: string;
+    target: PrivatePostDraft | PrivatePostPendingPublishMode | PrivatePostPendingMode | PrivatePostPendingConfirm;
+    stage: { rawText: string; semanticText: string; semanticIsPost: boolean; staged: { attachments: PostAttachment[]; uploadedKeys: string[] } | null };
+  }) {
+    const permit = this.interactionFence.snapshot(bot.tenantId);
+    if (!this.interactionFence.isCurrent(permit)) {
+      if (stage.staged) await this.clearStagedPrivatePostAttachments(stage.staged.uploadedKeys);
+      return false;
+    }
+
+    if (!this.isPrivatePostContentTargetCurrent(draftKey, target)) {
+      if (stage.staged) await this.clearStagedPrivatePostAttachments(stage.staged.uploadedKeys);
+      await this.sendPrivateMessage(botQqUin, userQqUin, "这条补充没有生效：稿件已经提交或取消，请重新发送，或重新发「投稿」。").catch(() => undefined);
+      return false;
+    }
+
+    const draftText = stage.semanticIsPost
+      ? this.extractSemanticAppendText(target.text, stage.semanticText)
+      : stage.rawText;
+
+    if (draftText.length > 0) {
+      const combined = (target.text ? `${target.text}\n${draftText}` : draftText).trim();
+      if (combined.length > 1_000) {
+        if (stage.staged) await this.clearStagedPrivatePostAttachments(stage.staged.uploadedKeys);
+        await this.sendPrivateMessage(botQqUin, userQqUin, "正文太长了，合并后请控制在 1000 字以内。");
         return false;
       }
     }
 
-    if (!this.interactionFence.isCurrent(permit)) {
-      if (staged) await this.clearStagedPrivatePostAttachments(staged.uploadedKeys);
+    if (stage.staged && target.attachments.length + stage.staged.attachments.length > 9) {
+      await this.clearStagedPrivatePostAttachments(stage.staged.uploadedKeys);
+      await this.sendPrivateMessage(botQqUin, userQqUin, "图片最多 9 张，请删减后再继续发送。");
       return false;
     }
 
     if (draftText.length > 0) {
-      target.text = (currentText ? `${currentText}\n${draftText}` : draftText).trim();
+      target.text = (target.text ? `${target.text}\n${draftText}` : draftText).trim();
       target.history.push({ type: "text", text: draftText });
     }
 
-    if (staged) {
-      target.attachments.push(...staged.attachments);
-      target.uploadedKeys.push(...staged.uploadedKeys);
-      target.history.push({ type: "images", attachmentCount: staged.attachments.length, uploadedKeys: staged.uploadedKeys });
+    if (stage.staged) {
+      target.attachments.push(...stage.staged.attachments);
+      target.uploadedKeys.push(...stage.staged.uploadedKeys);
+      target.history.push({ type: "images", attachmentCount: stage.staged.attachments.length, uploadedKeys: stage.staged.uploadedKeys });
     }
 
-    const didAppend = draftText.length > 0 || staged !== null;
+    const didAppend = draftText.length > 0 || stage.staged !== null;
     if (didAppend) {
       target.updatedAt = Date.now();
     }
@@ -2896,10 +3934,11 @@ export class OneBotRuntime {
     await this.ensurePrivatePostingAllowed(bot.tenantId, userQqUin);
 
     const draftKey = this.getPrivatePostDraftKey(botQqUin, userQqUin);
+    this.clearPrivatePostAggregateBuffer(draftKey);
     const pendingPublishMode = this.privatePostPendingPublishModes.get(draftKey);
     if (pendingPublishMode) {
       await this.clearPrivatePostPendingPublishMode(draftKey);
-      const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+      const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
       await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostCancelled(privateStylishEnabled));
       return;
     }
@@ -2907,15 +3946,19 @@ export class OneBotRuntime {
     const pending = this.privatePostPendingModes.get(draftKey);
     if (pending) {
       await this.clearPrivatePostPending(draftKey);
-      const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+      await this.clearPrivatePostPendingConfirm(draftKey);
+      await this.clearPrivatePostDraft(draftKey);
+      const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
       await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostCancelled(privateStylishEnabled));
       return;
     }
 
     const pendingConfirm = this.privatePostPendingConfirms.get(draftKey);
     if (pendingConfirm) {
+      await this.clearPrivatePostPending(draftKey);
       await this.clearPrivatePostPendingConfirm(draftKey);
-      const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+      await this.clearPrivatePostDraft(draftKey);
+      const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
       await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostCancelled(privateStylishEnabled));
       return;
     }
@@ -2927,8 +3970,17 @@ export class OneBotRuntime {
     }
 
     await this.clearPrivatePostDraft(draftKey);
-    const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+    const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostCancelled(privateStylishEnabled));
+  }
+
+  /** 现读当前私聊语义收稿开关：草稿里的快照可能已过期（管理员中途切换模式）。 */
+  private async readPrivatePostAiIntakeEnabled(tenantId: string) {
+    const aiSettings = await readTenantAiSettings(tenantId);
+    return isPrivatePostAiIntakeActive(
+      aiSettings.rules.privatePostAiEnabled === true,
+      aiSettings.mode === "llm" && aiSettings.apiKeyConfigured,
+    );
   }
 
   private async requestPrivatePostSubmitConfirmation({
@@ -2951,23 +4003,28 @@ export class OneBotRuntime {
       return;
     }
 
-    const text = resolvePrivatePostSubmissionText(draft.text, draft.attachments.length);
-    if (!text) {
-      await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix("请先发送文字或图片，再说“结束”。", messageSuffix));
+    // 用当前模式生成提示与校验（草稿里的开关快照可能已过期）。
+    const aiIntakeEnabled = await this.readPrivatePostAiIntakeEnabled(bot.tenantId);
+    // 读设置的 await 期间草稿可能被取消或替换，也不能沿用 await 前读到的正文。
+    const currentDraft = this.privatePostDrafts.get(draftKey);
+    if (currentDraft !== draft) {
       return;
     }
-    if (text.length > 1_000) {
-      await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(draft.aiIntakeEnabled ? "正文太长了，请控制在 1000 字以内，再确认提交。" : "正文太长了，请控制在 1000 字以内，再发送“结束”。", messageSuffix));
+    const text = resolvePrivatePostSubmissionText(currentDraft.text, currentDraft.attachments.length);
+    // 与最终提交共用同一套闸门：缺正文在这里就提示，不再等用户点了确认才报错。
+    const blockReason = privatePostSubmitBlockReason(text, currentDraft.attachments.length, aiIntakeEnabled);
+    if (blockReason) {
+      await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(blockReason, messageSuffix));
       return;
     }
 
     this.privatePostDrafts.delete(draftKey);
     this.privatePostPendingConfirms.set(draftKey, {
-      ...draft,
-      text,
+      ...currentDraft,
+      aiIntakeEnabled,
       updatedAt: Date.now(),
     });
-    await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(formatPrivatePostConfirmPrompt(text, draft.attachments.length, draft.aiIntakeEnabled), messageSuffix));
+    await this.sendPrivateMessage(botQqUin, userQqUin, appendMessageSuffix(formatPrivatePostConfirmPrompt(text, currentDraft.attachments.length, aiIntakeEnabled, currentDraft.anonymous), messageSuffix));
   }
 
   private async submitPrivatePostPendingConfirm({
@@ -2979,38 +4036,48 @@ export class OneBotRuntime {
     botQqUin: string;
     userQqUin: string;
   }) {
+    // 账号校验交给 createPostFromPrivateDraft（它在错误分支里会把稿件退回草稿）。
+    // 这里再查一遍会抛到 catch 之外，用户就永远停在确认态。
     const draftKey = this.getPrivatePostDraftKey(botQqUin, userQqUin);
-    if (this.privatePostSubmissionsInFlight.has(draftKey)) {
+    const pending = this.privatePostPendingConfirms.get(draftKey);
+    if (!pending) {
+      await this.sendPrivateMessage(botQqUin, userQqUin, "还没有等待确认的投稿。");
       return;
     }
-    this.privatePostSubmissionsInFlight.add(draftKey);
-    try {
-      await this.ensurePrivatePostingAllowed(bot.tenantId, userQqUin);
 
-      const pending = this.privatePostPendingConfirms.get(draftKey);
-      if (!pending) {
-        await this.sendPrivateMessage(botQqUin, userQqUin, "还没有等待确认的投稿。");
-        return;
-      }
-
-      const result = await this.createPostFromPrivateDraft(bot, userQqUin, pending).catch(async (error) => {
-        if (error instanceof BotWorkflowError) {
-          await this.sendPrivateMessage(botQqUin, userQqUin, error.message).catch(() => undefined);
-          return null;
+    const result = await this.createPostFromPrivateDraft(bot, userQqUin, pending).catch(async (error) => {
+      if (error instanceof BotWorkflowError) {
+        // 校验失败（缺图片/超长/账号不可用）不能把用户卡在确认态：退回可编辑草稿，
+        // 用户补齐后再 #结束。只有「同一份待确认稿件仍是当前状态」时才恢复，
+        // 期间新建的投稿优先保留，旧稿的附件直接清理。
+        const stillCurrent = this.privatePostPendingConfirms.get(draftKey) === pending;
+        if (stillCurrent) {
+          this.privatePostPendingConfirms.delete(draftKey);
+          this.privatePostAppendedMessageIds.delete(draftKey);
         }
-        throw error;
-      });
-      if (!result) {
-        return;
+        const hasNewerState = this.privatePostDrafts.has(draftKey)
+          || this.privatePostPendingPublishModes.has(draftKey)
+          || this.privatePostPendingModes.has(draftKey)
+          || this.privatePostPendingConfirms.has(draftKey);
+        if (stillCurrent && !hasNewerState) {
+          this.privatePostDrafts.set(draftKey, { ...pending, updatedAt: Date.now() });
+        } else {
+          await this.clearStagedPrivatePostAttachments(pending.uploadedKeys);
+        }
+        await this.sendPrivateMessage(botQqUin, userQqUin, error.message).catch(() => undefined);
+        return null;
       }
-
-      const { post } = result;
-      this.privatePostPendingConfirms.delete(draftKey);
-      const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
-      await this.sendPrivateMessage(botQqUin, userQqUin, formatSubmissionSuccess(post.displayId, stylishEnabled));
-    } finally {
-      this.privatePostSubmissionsInFlight.delete(draftKey);
+      throw error;
+    });
+    if (!result) {
+      return;
     }
+
+    const { post } = result;
+    this.privatePostPendingConfirms.delete(draftKey);
+    this.privatePostAppendedMessageIds.delete(draftKey);
+    const botStylish = await this.resolveBotStylish(bot.tenantId);
+    await this.sendPrivateMessage(botQqUin, userQqUin, formatSubmissionSuccess(post.displayId, botStylish.enabled, botStylish.messages("submissionSuccess")));
   }
 
   private async resumePrivatePostDraftFromPendingConfirm({
@@ -3026,14 +4093,11 @@ export class OneBotRuntime {
 
     const draftKey = this.getPrivatePostDraftKey(botQqUin, userQqUin);
     const pending = this.privatePostPendingConfirms.get(draftKey);
-    if (!pending) {
-      await this.sendPrivateMessage(botQqUin, userQqUin, "还没有等待确认的投稿。");
-      return;
-    }
-
+    if (!pending) return;
     this.privatePostPendingConfirms.delete(draftKey);
+    this.privatePostAppendedMessageIds.delete(draftKey);
     this.privatePostDrafts.set(draftKey, pending);
-    const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+    const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostDraftPrompt(privateStylishEnabled, pending.aiIntakeEnabled));
   }
 
@@ -3076,6 +4140,47 @@ export class OneBotRuntime {
     }
   }
 
+  /** 没有 message_id 时的重投判据：同一段正文 + 同一组图片再发一次就忽略。 */
+  private buildPrivatePostAppendFingerprint(text: string, imageSegments: unknown[]) {
+    const trimmed = text.trim();
+    const images = imageSegments
+      .map((segment) => {
+        const data = (segment as { data?: Record<string, unknown> } | null)?.data;
+        return String(data?.file ?? data?.url ?? "");
+      })
+      .filter(Boolean);
+    if (!trimmed && images.length === 0) {
+      return "";
+    }
+    return `fp:${trimmed}|${images.join(",")}`;
+  }
+
+  /** 同一 draftKey 的写操作排队执行。 */
+  private async withPrivatePostLock<T>(draftKey: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.privatePostLocks.get(draftKey) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(task);
+    const settled = current.then(() => undefined, () => undefined);
+    this.privatePostLocks.set(draftKey, settled);
+    try {
+      return await current;
+    } finally {
+      if (this.privatePostLocks.get(draftKey) === settled) {
+        this.privatePostLocks.delete(draftKey);
+      }
+    }
+  }
+
+  /** 目标对象是否仍是该用户的当前草稿/待选模式/待确认稿件（防止await 期间被替换或提交）。 */
+  private isPrivatePostContentTargetCurrent(
+    draftKey: string,
+    target: PrivatePostDraft | PrivatePostPendingPublishMode | PrivatePostPendingMode | PrivatePostPendingConfirm,
+  ) {
+    return this.privatePostDrafts.get(draftKey) === target
+      || this.privatePostPendingPublishModes.get(draftKey) === target
+      || this.privatePostPendingModes.get(draftKey) === target
+      || this.privatePostPendingConfirms.get(draftKey) === target;
+  }
+
   private async clearPrivatePostDraft(draftKey: string) {
     const existing = this.privatePostDrafts.get(draftKey);
     if (!existing) {
@@ -3116,6 +4221,7 @@ export class OneBotRuntime {
   }
 
   private async clearPrivatePostPendingConfirm(draftKey: string) {
+    this.privatePostAppendedMessageIds.delete(draftKey);
     const existing = this.privatePostPendingConfirms.get(draftKey);
     if (!existing) {
       return;
@@ -3128,6 +4234,23 @@ export class OneBotRuntime {
     }
   }
 
+  private async clearReviewPublishModeSelection(key: string) {
+    const existing = this.reviewPublishModeSelections.get(key);
+    if (!existing) {
+      return;
+    }
+    this.reviewPublishModeSelections.delete(key);
+    if (this.config && existing.uploadedKeys.length > 0) {
+      await deleteAttachmentObjects(this.config, existing.uploadedKeys).catch((error) => {
+        this.logger.warn({ error, key }, "failed to cleanup review publish mode selection attachments");
+      });
+    }
+  }
+
+  private getReviewPublishModeSelectionKey(botQqUin: string, operatorQqUin: string) {
+    return `${botQqUin}:${operatorQqUin}`;
+  }
+
   private async clearStagedPrivatePostAttachments(uploadedKeys: string[]) {
     if (!this.config || uploadedKeys.length === 0) {
       return;
@@ -3136,6 +4259,273 @@ export class OneBotRuntime {
     await deleteAttachmentObjects(this.config, uploadedKeys).catch((error) => {
       this.logger.warn({ error }, "failed to cleanup staged private post attachments");
     });
+  }
+
+  private async stageReviewPublishAttachments(
+    bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null },
+    event: OneBotMessageEvent,
+    permit: TenantInteractionPermit,
+  ): Promise<{ attachments: PostAttachment[]; uploadedKeys: string[] }> {
+    const imageSegments = extractOneBotImageSegments(event.message);
+    if (imageSegments.length === 0) {
+      return { attachments: [], uploadedKeys: [] };
+    }
+    if (imageSegments.length > 9) {
+      throw new BotWorkflowError("最多 9 张图片", 400);
+    }
+    if (!this.config) {
+      throw new BotWorkflowError("当前环境未配置附件存储，无法通过图片投稿", 503);
+    }
+
+    const compression = await readTenantImageCompression(prisma, bot.tenantId);
+    const imageUploadLimits = resolveImageUploadLimits({
+      maxSizeMb: compression.maxSizeMb,
+      compressionEnabled: compression.enabled,
+    });
+    const sourceFetchLimits = {
+      maxBytes: imageUploadLimits.sourceMaxBytes,
+      sizeErrorMessage: buildImageSourceSizeErrorMessage({
+        compressionEnabled: compression.enabled,
+        maxSizeMb: compression.maxSizeMb,
+      }),
+    };
+    const attachments: PostAttachment[] = [];
+    const uploadedKeys: string[] = [];
+
+    try {
+      for (const segment of imageSegments) {
+        if (!this.interactionFence.isCurrent(permit)) {
+          throw new BotWorkflowError("校园墙已暂停或归档", 409);
+        }
+        const source = await this.resolvePrivatePostImageSource(
+          bot.qqUin.toString(),
+          bot.tenantId,
+          permit,
+          segment,
+          sourceFetchLimits,
+        );
+        const fileName = source.fileName || normalizeImageFileName(source.url) || "attachment.jpg";
+        const compressed = await compressImageBuffer(source.bytes, source.contentType, compression);
+        const sizeValidation = validateProcessedImageSize(compressed.byteLength, compression.maxSizeMb);
+        if (!sizeValidation.ok) {
+          throw new BotWorkflowError(sizeValidation.message, sizeValidation.status);
+        }
+        const uploaded = await runWithActiveTenantLease(prisma, bot.tenantId, async () => {
+          if (!this.interactionFence.isCurrent(permit)) {
+            throw new BotWorkflowError("校园墙已暂停或归档", 409);
+          }
+          return uploadAttachmentBytes({
+            config: this.config!,
+            tenantId: bot.tenantId,
+            kind: "image",
+            contentType: source.contentType,
+            fileName,
+            body: compressed,
+          });
+        });
+        if (!uploaded.active) {
+          throw new BotWorkflowError("校园墙已暂停或归档", 409);
+        }
+        const attachment = uploaded.value;
+        if (!this.interactionFence.isCurrent(permit)) {
+          await deleteAttachmentObjects(this.config!, [attachment.key]).catch(() => undefined);
+          throw new BotWorkflowError("校园墙已暂停或归档", 409);
+        }
+        attachments.push(attachment);
+        uploadedKeys.push(attachment.key);
+      }
+      return { attachments, uploadedKeys };
+    } catch (error) {
+      if (this.config && uploadedKeys.length > 0) {
+        await deleteAttachmentObjects(this.config, uploadedKeys).catch((cleanupError) => {
+          this.logger.warn({ error: cleanupError }, "failed to cleanup review publish attachment upload");
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async findFirstWallAuthor(tenantId: string, botId?: string) {
+    const bots = await prisma.botAccount.findMany({
+      where: {
+        tenantId,
+        enabled: true,
+        ...(botId ? { id: botId } : {}),
+      },
+      orderBy: { createdAt: "asc" },
+      take: 1,
+    });
+    const firstBot = bots[0] ?? null;
+    if (!firstBot) {
+      throw new BotWorkflowError("当前校园墙没有可用墙号，无法以墙的身份发布", 409);
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { qqUin: firstBot.qqUin },
+    });
+    if (existing) {
+      return existing;
+    }
+
+    const passwordHash = await hashPassword(generateBotPassword());
+    return prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          qqUin: firstBot.qqUin,
+          displayName: firstBot.displayName || `QQ ${firstBot.qqUin.toString()}`,
+          passwordHash,
+          passwordChangeRequired: true,
+        },
+      });
+      const existingMembership = await tx.tenantMembership.findUnique({
+        where: { tenantId_userId: { tenantId, userId: user.id } },
+      });
+      if (!existingMembership) {
+        await tx.tenantMembership.create({
+          data: {
+            tenantId,
+            userId: user.id,
+            role: "reviewer",
+          },
+        });
+      }
+      return user;
+    });
+  }
+
+  private async createApprovedPostFromReviewPublish({
+    bot,
+    operatorQqUin,
+    text,
+    attachments,
+    uploadedKeys,
+  }: {
+    bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null };
+    operatorQqUin: string;
+    text: string;
+    attachments: PostAttachment[];
+    uploadedKeys: string[];
+  }) {
+    const access = await this.ensurePrivatePostingAllowed(bot.tenantId, operatorQqUin);
+    const wallAuthor = await this.findFirstWallAuthor(bot.tenantId, bot.id);
+    const trimmedText = text.trim();
+    if (!trimmedText) {
+      await this.clearReviewPublishAttachments(uploadedKeys);
+      throw new BotWorkflowError("发布内容不能为空", 400);
+    }
+    if (trimmedText.length > 1_000) {
+      await this.clearReviewPublishAttachments(uploadedKeys);
+      throw new BotWorkflowError("发布内容太长，请控制在 1000 字以内", 400);
+    }
+
+    const injectionResult = detectPostInjection({ text: trimmedText });
+    if (injectionResult.detected) {
+      await this.clearReviewPublishAttachments(uploadedKeys);
+      throw new BotWorkflowError(`发布内容不安全：${injectionResult.reason}`, 400);
+    }
+
+    let post: Awaited<ReturnType<typeof prisma.post.create>> | null = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        post = await prisma.$transaction(
+          async (tx) => {
+            if (!await lockActiveTenantRuntime(tx, bot.tenantId)) {
+              throw new BotWorkflowError("校园墙已暂停或归档", 409);
+            }
+
+            const tenant = await tx.tenant.update({
+              where: { id: bot.tenantId },
+              data: { nextPostDisplayId: { increment: 1 } },
+              select: { nextPostDisplayId: true },
+            });
+            const displayId = tenant.nextPostDisplayId - 1;
+
+            return tx.post.create({
+              data: {
+                tenantId: bot.tenantId,
+                authorId: wallAuthor.id,
+                displayId,
+                text: trimmedText,
+                anonymous: false,
+                attachments,
+                status: "approved",
+                logs: {
+                  create: {
+                    tenantId: bot.tenantId,
+                    actorId: access.operator.id,
+                    newStatus: "approved",
+                    comment: "审核群发布命令创建，已进入发布队列",
+                  },
+                },
+              },
+            });
+          },
+          { isolationLevel: TransactionIsolationLevel.Serializable, maxWait: 15_000, timeout: 60_000 },
+        );
+        break;
+      } catch (error) {
+        if (error instanceof BotWorkflowError) {
+          throw error;
+        }
+        if (isTransactionSerializationFailure(error) && attempt < 2) {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    if (!post) {
+      await this.clearReviewPublishAttachments(uploadedKeys);
+      throw new BotWorkflowError("发布失败，请稍后再试", 503);
+    }
+
+    await writeAuditLog({
+      tenantId: bot.tenantId,
+      actorId: access.operator.id,
+      action: "bot.publish.create_post",
+      targetType: "post",
+      targetId: post.id,
+      detail: {
+        displayId: post.displayId,
+        botQqUin: bot.qqUin.toString(),
+        operatorQqUin,
+        attachmentCount: attachments.length,
+      },
+    });
+
+    const publishMode = await readTenantPublishMode(prisma, bot.tenantId);
+    if (publishMode.mode === "accumulate") {
+      await addApprovedPostToBatch(this.queue, bot.tenantId, post.id, access.operator.id, this.logger);
+    } else {
+      await enqueuePublishFanout(this.queue, bot.tenantId, post.id, access.operator.id);
+    }
+
+    return { post, publishMode };
+  }
+
+  private async clearReviewPublishAttachments(uploadedKeys: string[]) {
+    if (!this.config || uploadedKeys.length === 0) {
+      return;
+    }
+    await deleteAttachmentObjects(this.config, uploadedKeys).catch((error) => {
+      this.logger.warn({ error }, "failed to cleanup review publish attachments");
+    });
+  }
+
+  private async readReviewPublishAttachmentsAsImages(attachments: PostAttachment[]): Promise<Array<{ name: string; bytes: Uint8Array }>> {
+    if (!this.config) {
+      return [];
+    }
+    const storage = getStorageDriver(this.config);
+    const results: Array<{ name: string; bytes: Uint8Array }> = [];
+    for (const attachment of attachments) {
+      const object = await storage.getBytes(attachment.key);
+      if (!object) {
+        throw new BotWorkflowError("无法读取已选择的图片附件，请重新发布", 400);
+      }
+      results.push({ name: attachment.fileName || "image.jpg", bytes: object.bytes });
+    }
+    return results;
   }
 
   private async stagePrivatePostAttachments(
@@ -3339,7 +4729,7 @@ export class OneBotRuntime {
     pendingConfirm?: PrivatePostPendingConfirm | undefined;
     draft?: PrivatePostDraft | undefined;
   }) {
-    const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+    const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     if (pendingPublishMode) {
       await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostPublishModePrompt(privateStylishEnabled));
       return;
@@ -3357,7 +4747,7 @@ export class OneBotRuntime {
       await this.sendPrivateMessage(
         botQqUin,
         userQqUin,
-        formatPrivatePostConfirmPrompt(previewText, pendingConfirm.attachments.length, pendingConfirm.aiIntakeEnabled),
+        formatPrivatePostConfirmPrompt(previewText, pendingConfirm.attachments.length, pendingConfirm.aiIntakeEnabled, pendingConfirm.anonymous),
       );
       return;
     }
@@ -3404,7 +4794,7 @@ export class OneBotRuntime {
     }
 
     this.privatePostPendingPublishModes.delete(draftKey);
-    const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+    const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     const anonymous = pending.initialAnonymous ?? null;
 
     if (anonymous !== null) {
@@ -3485,7 +4875,7 @@ export class OneBotRuntime {
       return;
     }
 
-    const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+    const privateStylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostBodyStart(privateStylishEnabled, pending.aiIntakeEnabled === true));
   }
 
@@ -3503,43 +4893,37 @@ export class OneBotRuntime {
     const draftKey = this.getPrivatePostDraftKey(botQqUin, userQqUin);
     const pendingPublishMode = this.privatePostPendingPublishModes.get(draftKey);
     if (pendingPublishMode) {
-      const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
-      const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
-      const undone = await this.popPrivatePostHistoryEntry(draftKey, pendingPublishMode, stylishEnabled);
-      if (!undone) {
-        await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostPublishModePrompt(privateStylishEnabled));
-        return;
-      }
-      await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostPublishModePrompt(privateStylishEnabled));
+      const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
+      await this.popPrivatePostHistoryEntry(draftKey, pendingPublishMode, stylishEnabled);
+      await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostPublishModePrompt(stylishEnabled));
       return;
     }
 
     const pending = this.privatePostPendingModes.get(draftKey);
     if (pending) {
-      const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
-      const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+      const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
       const undone = await this.popPrivatePostHistoryEntry(draftKey, pending, stylishEnabled);
       if (!undone) {
-        await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostModePrompt(privateStylishEnabled, pending.aiIntakeEnabled === true));
+        await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostModePrompt(stylishEnabled, pending.aiIntakeEnabled === true));
         return;
       }
-      await this.sendPrivateMessage(botQqUin, userQqUin, this.formatPrivatePostPendingSummary(pending.text, pending.attachments.length, privateStylishEnabled, pending.aiIntakeEnabled === true));
+      await this.sendPrivateMessage(botQqUin, userQqUin, this.formatPrivatePostPendingSummary(pending.text, pending.attachments.length, stylishEnabled, pending.aiIntakeEnabled === true));
       return;
     }
 
     const pendingConfirm = this.privatePostPendingConfirms.get(draftKey);
     if (pendingConfirm) {
-      const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
+      const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
       await this.popPrivatePostHistoryEntry(draftKey, pendingConfirm, stylishEnabled);
       if (!pendingConfirm.text.trim() && pendingConfirm.attachments.length === 0) {
         this.privatePostPendingConfirms.delete(draftKey);
+        this.privatePostAppendedMessageIds.delete(draftKey);
         this.privatePostDrafts.set(draftKey, pendingConfirm);
-        const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
-        await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostDraftPrompt(privateStylishEnabled, pendingConfirm.aiIntakeEnabled));
+        await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostDraftPrompt(stylishEnabled, pendingConfirm.aiIntakeEnabled));
         return;
       }
       const previewText = resolvePrivatePostSubmissionText(pendingConfirm.text, pendingConfirm.attachments.length);
-      await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostConfirmPrompt(previewText, pendingConfirm.attachments.length, pendingConfirm.aiIntakeEnabled));
+      await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostConfirmPrompt(previewText, pendingConfirm.attachments.length, pendingConfirm.aiIntakeEnabled, pendingConfirm.anonymous));
       return;
     }
 
@@ -3549,20 +4933,33 @@ export class OneBotRuntime {
       return;
     }
 
-    const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
-    const privateStylishEnabled = await readTenantBotPrivatePostStylishEnabled(prisma, bot.tenantId);
+    const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
     const undone = await this.popPrivatePostHistoryEntry(draftKey, draft, stylishEnabled);
     if (!undone) {
-      await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostDraftPrompt(privateStylishEnabled, draft.aiIntakeEnabled === true));
+      await this.sendPrivateMessage(botQqUin, userQqUin, formatPrivatePostDraftPrompt(stylishEnabled, draft.aiIntakeEnabled === true));
       return;
     }
-    await this.sendPrivateMessage(botQqUin, userQqUin, this.formatPrivatePostDraftSummary(draft.text, draft.attachments.length, draft.anonymous, privateStylishEnabled, draft.aiIntakeEnabled === true));
+    await this.sendPrivateMessage(botQqUin, userQqUin, this.formatPrivatePostDraftSummary(draft.text, draft.attachments.length, draft.anonymous, stylishEnabled, draft.aiIntakeEnabled === true));
   }
 
   private async popPrivatePostHistoryEntry(draftKey: string, target: PrivatePostDraft | PrivatePostPendingPublishMode | PrivatePostPendingMode, stylishEnabled = false) {
     const entry = target.history.pop();
     if (!entry) {
       return null;
+    }
+
+    // #撤回 只让被撤掉的那条能重新追加：文本条目按指纹精确删除，
+    // 保留其它仍在草稿里的消息的重投保护。图片条目没有稳定指纹，只能整组放开。
+    const appendedIds = this.privatePostAppendedMessageIds.get(draftKey);
+    if (appendedIds) {
+      if (entry.type === "text") {
+        appendedIds.delete(`fp:${entry.text}|`);
+      } else {
+        appendedIds.clear();
+      }
+      if (appendedIds.size === 0) {
+        this.privatePostAppendedMessageIds.delete(draftKey);
+      }
     }
 
     if (entry.type === "text") {
@@ -3637,12 +5034,10 @@ export class OneBotRuntime {
   ) {
     const access = await this.ensurePrivatePostingAllowed(bot.tenantId, userQqUin);
     const text = resolvePrivatePostSubmissionText(draft.text, draft.attachments.length);
-
-    if (!text) {
-      throw new BotWorkflowError("请先发送文字或图片，再发送“结束”。", 400);
-    }
-    if (text.length > 1_000) {
-      throw new BotWorkflowError("正文太长了，请控制在 1000 字以内，再发送“结束”。", 400);
+    const aiIntakeEnabled = await this.readPrivatePostAiIntakeEnabled(bot.tenantId);
+    const blockReason = privatePostSubmitBlockReason(text, draft.attachments.length, aiIntakeEnabled);
+    if (blockReason) {
+      throw new BotWorkflowError(blockReason, 400);
     }
 
     const validation = await this.validatePrivatePostSubmission(bot.tenantId, text, draft.attachments.map((item) => ({
@@ -3744,7 +5139,7 @@ export class OneBotRuntime {
               },
             });
           },
-          { isolationLevel: TransactionIsolationLevel.Serializable },
+          { isolationLevel: TransactionIsolationLevel.Serializable, maxWait: 15_000, timeout: 60_000 },
         );
         break;
       } catch (error) {
@@ -3780,106 +5175,115 @@ export class OneBotRuntime {
         this.logger.warn({ error, postId: post.id }, "failed to notify review group from private post");
       });
     }
+    void assessPostForReview({ tenantId: bot.tenantId, postId: post.id, logger: this.logger, onAssessmentReady: (readyPostId) => this.notifyAiReviewAssistance(readyPostId) }).catch((error) => {
+      this.logger.warn({ error, postId: post.id }, "failed to assess private post for AI review");
+    });
 
     return { post };
   }
 
-  private async tryHandleQuotedRecallDecision({
-    bot,
-    groupId,
-    operatorQqUin,
-    displayId,
-    action,
-    comment,
-  }: {
-    bot: { tenantId: string };
-    groupId: string;
-    operatorQqUin: string;
-    displayId: number;
-    action: "approve" | "reject";
-    comment?: string | null;
-  }): Promise<boolean> {
-    const post = await prisma.post.findFirst({
-      where: {
-        tenantId: bot.tenantId,
-        displayId,
-        status: "pending_recall",
-      },
-      select: {
-        id: true,
-        displayId: true,
-      },
+  // 竞选相关通知：审核群与私信均走现有 review 通道。
+  async notifyNewCampaign(campaignId: string) {
+    const campaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      include: { author: true },
     });
-    if (!post) {
-      return false;
-    }
-
-    const { operator } = await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
-    if (action === "approve") {
+    if (!campaign) return;
+    const bots = await prisma.botAccount.findMany({
+      where: { tenantId: campaign.tenantId, enabled: true, reviewGroupId: { not: null } },
+      orderBy: { createdAt: "asc" },
+    });
+    const text = `竞选 #${campaign.displayId} 「${campaign.title}」待审核，可用 #投票通过 ${campaign.displayId} 或 #投票拒绝 <理由> ${campaign.displayId} 处理。`;
+    for (const bot of bots) {
+      if (!bot.reviewGroupId) continue;
+      const status = this.getBotConnectionStatus(bot.qqUin.toString());
+      if (!status.online) continue;
       try {
-        const result = await executePostRecall({
-          tenantId: bot.tenantId,
-          postId: post.id,
-          actorId: operator.id,
-          logger: this.logger,
-        });
-        await this.notifyPostRecalled(result.post.id, result.results.length);
-        return true;
+        await this.sendGroupMessage(bot.qqUin.toString(), bot.reviewGroupId, text);
       } catch (error) {
-        if (error instanceof PostRecallExecutionError) {
-          await this.notifyPostRecallFailed(post.id, error.results).catch(() => undefined);
-          throw new BotWorkflowError("部分发布目标撤回失败，请检查日志后重试", 502);
-        }
-        if (error instanceof PostRecallNotSupportedError) {
-          throw new BotWorkflowError(error.message, 409);
-        }
-        throw error;
+        this.logger.warn({ botId: bot.id, error }, "failed to notify review group for campaign");
       }
     }
+    if (!campaign.anonymous && campaign.author) {
+      void this.sendPrivateMessageViaTenantBots(campaign.tenantId, campaign.author.qqUin, `你发起的竞选 #${campaign.displayId}「${campaign.title}」已进入审核队列。`);
+    }
+  }
 
-    const reason = comment?.trim() || "审核员拒绝撤回申请";
-    try {
-      await prisma.post.update({
-        where: {
-          id: post.id,
-          status: "pending_recall",
-        },
-        data: {
-          status: "published",
-          recallIgnored: false,
-          recallIgnoredAt: null,
-          logs: {
-            create: {
-              tenantId: bot.tenantId,
-              actorId: operator.id,
-              oldStatus: "pending_recall",
-              newStatus: "published",
-              comment: reason,
-            },
-          },
-        },
-      });
-    } catch (error) {
-      if (isPrismaKnownRequestError(error) && error.code === "P2025") {
-        throw new BotWorkflowError(`稿件 #${displayId} 的撤回申请已被处理`, 409);
-      }
-      throw error;
-    }
-    await writeAuditLog({
-      tenantId: bot.tenantId,
-      actorId: operator.id,
-      action: "post.recall.reject",
-      targetType: "post",
-      targetId: post.id,
-      detail: {
-        displayId: post.displayId,
-        comment: reason,
-        groupId,
-        source: "review_group_reply",
-      },
+  async notifyCampaignApproved(campaignId: string) {
+    const campaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      include: { author: true },
     });
-    await this.notifyPostRecallRejected(post.id, reason);
-    return true;
+    if (!campaign) return;
+    if (!campaign.anonymous && campaign.author) {
+      void this.sendPrivateMessageViaTenantBots(campaign.tenantId, campaign.author.qqUin, `你的竞选 #${campaign.displayId}「${campaign.title}」已通过审核，开始计时并开放投票。`);
+    }
+  }
+
+  async notifyCampaignRejected(campaignId: string, reason: string | null) {
+    const campaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      include: { author: true },
+    });
+    if (!campaign) return;
+    if (!campaign.anonymous && campaign.author) {
+      const text = reason
+        ? `你的竞选 #${campaign.displayId}「${campaign.title}」未通过审核。理由：${reason}`
+        : `你的竞选 #${campaign.displayId}「${campaign.title}」未通过审核。`;
+      void this.sendPrivateMessageViaTenantBots(campaign.tenantId, campaign.author.qqUin, text);
+    }
+  }
+
+  async notifyCampaignTakenDown(campaignId: string, adminId: string) {
+    void adminId;
+    const campaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      include: { author: true },
+    });
+    if (!campaign) return;
+    if (!campaign.anonymous && campaign.author) {
+      void this.sendPrivateMessageViaTenantBots(campaign.tenantId, campaign.author.qqUin, `你的竞选 #${campaign.displayId}「${campaign.title}」已被管理员下架，不再接受投票。`);
+    }
+  }
+
+  // 毕业去向相关通知：新记录进入审核队列、审核通过/驳回。
+  async notifyNewGraduation(graduationId: string) {
+    const record = await prisma.userGraduation.findUnique({
+      where: { id: graduationId },
+      include: { author: true },
+    });
+    if (!record) return;
+    const bots = await prisma.botAccount.findMany({
+      where: { tenantId: record.tenantId, enabled: true, reviewGroupId: { not: null } },
+      orderBy: { createdAt: "asc" },
+    });
+    const authorName = record.author.displayName ?? record.author.qqUin.toString();
+    // 用户可控字段先转义 CQ 码并压平换行，防止注入 [CQ:...] 段或伪造指令行。
+    const singleLine = (value: string) => escapeCqCode(value).replace(/\r?\n/g, " ");
+    const text = `毕业去向 #${record.displayId} 待审核：${singleLine(authorName)} 提交 ${record.graduationYear} 届（${record.classYear} 级）· ${singleLine(record.education)} · ${singleLine(record.destination)}。可用 #毕业通过 ${record.displayId} 或 #毕业拒绝 <理由> ${record.displayId} 处理。`;
+    for (const bot of bots) {
+      if (!bot.reviewGroupId) continue;
+      const status = this.getBotConnectionStatus(bot.qqUin.toString());
+      if (!status.online) continue;
+      try {
+        await this.sendGroupMessage(bot.qqUin.toString(), bot.reviewGroupId, text);
+      } catch (error) {
+        this.logger.warn({ botId: bot.id, error }, "failed to notify review group for graduation");
+      }
+    }
+    void this.sendPrivateMessageViaTenantBots(record.tenantId, record.author.qqUin, `你提交的毕业去向 #${record.displayId} 已进入审核队列。`);
+  }
+
+  async notifyGraduationReviewed(graduationId: string, status: "approved" | "rejected", reason?: string | null) {
+    const record = await prisma.userGraduation.findUnique({
+      where: { id: graduationId },
+      include: { author: true },
+    });
+    if (!record) return;
+    const message = status === "approved"
+      ? `你提交的毕业去向 #${record.displayId} 已通过审核。`
+      : (reason ? `你提交的毕业去向 #${record.displayId} 未通过审核。理由：${reason}` : `你提交的毕业去向 #${record.displayId} 未通过审核。`);
+    void this.sendPrivateMessageViaTenantBots(record.tenantId, record.author.qqUin, message);
   }
 
   private async handleGroupMessage(event: OneBotMessageEvent) {
@@ -3891,33 +5295,140 @@ export class OneBotRuntime {
     }
 
     const bot = await findEnabledBot(botQqUin).catch(() => null);
-    if (!bot || normalizeId(bot.reviewGroupId ?? undefined) !== groupId) {
+    if (!bot) {
+      return;
+    }
+    const reviewGroupId = normalizeId(bot.reviewGroupId ?? undefined);
+    const privateForwardGroupId = resolvePrivateForwardGroupId(bot);
+    const isReviewGroup = reviewGroupId === groupId;
+    // 私聊消息转发到哪个群，就由哪个群承担 #回复（转发关闭时没有群可回复）。
+    const isPrivateReplyGroup = privateForwardGroupId !== null && normalizeId(privateForwardGroupId) === groupId;
+    if (!isReviewGroup && !isPrivateReplyGroup) {
       return;
     }
 
-    const command = parseReviewGroupCommand(
-      extractPlainText(event),
-      isMentioningBot(event, botQqUin) || this.extractReplyMessageId(event) !== null,
-    );
+    const plainText = extractPlainText(event);
 
+    // 引用消息预解析：用于多墙号去重路由与稿件编号解析。
+    const quoted = await this.fetchQuotedReplyMessage(event, botQqUin, plainText);
+    const quotedSenderId = quoted?.senderId ?? null;
+    const quotedBotRow = quotedSenderId && quotedSenderId !== botQqUin
+      ? await this.findBotAccountByQqUin(quotedSenderId).catch(() => null)
+      : null;
+    // 被引用消息来自本墙号自身或同租户墙号时，才作为多墙号被同时 @ 的去重路由依据；
+    // 跨租户墙号的消息不劫持当前租户的 @ 路由，避免 # 命令被错误租户的墙号执行。
+    const quotedBotSenderQqUin = quotedSenderId !== null && (quotedSenderId === botQqUin || quotedBotRow?.tenantId === bot.tenantId)
+      ? quotedSenderId
+      : null;
+
+    const mentioned = isMentioningBot(event, botQqUin);
+    const notice = quotedBotSenderQqUin && quoted ? parseReviewNotification(quoted.text) : null;
+    let command = parseReviewGroupCommand(plainText, mentioned);
+    if (!command && (mentioned || notice)) {
+      command = parseReviewGroupShortCommand(plainText);
+    }
+
+    // 引用本墙撤回申请的简写命令和按编号操作共用同一条审核路径。
+    const quotedDecision = notice?.recall && (command?.name === "通过" || command?.name === "拒绝")
+      && !parseDisplayId(command.args) && !parseRejectArgs(command.args);
+    if (quotedDecision && command) {
+      command = command.name === "通过"
+        ? { name: "撤回通过", args: "" }
+        : { name: "撤回拒绝", args: command.args.trim() || "审核员拒绝撤回申请" };
+    }
+
+    // 私聊转发群只处理 #回复，其余审核指令仍然只属于审核群。
+    if (!isReviewGroup && command?.name !== "回复") {
+      return;
+    }
 
     if (!command) {
+      // 审核群里直接发「帮助」/help（不带 # 也行）就回指令清单；仍交给首选 Bot，避免多墙号各回一遍。
+      // 单独的「？」不触发：群里问号多是追问稿件，刷清单会打断审核对话。
+      if (isReviewGroup && isReviewGroupHelpCommandText(plainText)) {
+        if (await this.shouldHandleReviewGroupCommandHere(event, bot, botQqUin, quotedBotSenderQqUin)) {
+          await this.sendGroupMessage(botQqUin, groupId, await this.resolveReviewGroupHelpText(bot, isPrivateReplyGroup)).catch((error) => {
+            this.logger.warn({ error, botQqUin, groupId }, "failed to send review group help");
+          });
+        }
+        return;
+      }
+
+      const publishModeSelectionKey = this.getReviewPublishModeSelectionKey(botQqUin, operatorQqUin);
+      const pendingPublishModeSelection = this.reviewPublishModeSelections.get(publishModeSelectionKey);
+      const normalizedReply = plainText.trim();
+      if (pendingPublishModeSelection && (normalizedReply === "1" || normalizedReply === "2" || normalizedReply === "3" || normalizedReply === "取消")) {
+        const selection = pendingPublishModeSelection;
+        await this.clearReviewPublishModeSelection(publishModeSelectionKey);
+        if (normalizedReply === "3" || normalizedReply === "取消") {
+          await this.clearReviewPublishAttachments(selection.uploadedKeys);
+          await this.sendGroupMessage(botQqUin, groupId, "已取消本次发布。");
+          return;
+        }
+        try {
+          if (normalizedReply === "1") {
+            const images = selection.attachments.length > 0 ? await this.readReviewPublishAttachmentsAsImages(selection.attachments) : undefined;
+            const result = await publishTextDirectViaBot({
+              botQqUin,
+              groupId,
+              operatorQqUin,
+              text: selection.text,
+              ...(images ? { images } : {}),
+            });
+            await this.clearReviewPublishAttachments(selection.uploadedKeys);
+            const stylishEnabled = await this.resolveStylishEnabled(bot.tenantId);
+            await this.sendGroupMessage(botQqUin, groupId, formatBotPublishSuccess(stylishEnabled, result.qzoneTid ?? undefined));
+            return;
+          }
+          const created = await this.createApprovedPostFromReviewPublish({
+            bot,
+            operatorQqUin,
+            text: selection.text,
+            attachments: selection.attachments,
+            uploadedKeys: selection.uploadedKeys,
+          });
+          await this.clearReviewPublishAttachments(selection.uploadedKeys);
+          await this.sendGroupMessage(
+            botQqUin,
+            groupId,
+            `已以墙的身份投稿发布，稿件 #${created.post.displayId} 已进入${created.publishMode.mode === "accumulate" ? "批量" : "即时"}发布队列`,
+          );
+          return;
+        } catch (error) {
+          await this.clearReviewPublishAttachments(selection.uploadedKeys);
+          this.logger.warn({ error, botQqUin, groupId }, "review publish mode selection failed");
+          await this.sendGroupMessage(botQqUin, groupId, toErrorMessage(error)).catch(() => undefined);
+          return;
+        }
+      }
       await this.replyToReviewGroupMention(event, botQqUin, groupId);
       return;
     }
 
     // 如果消息 @ 了其他 bot 但不是当前 bot，跳过（对应 bot 会处理）。未 @ 的审核群命令只由租户首选审核通知 Bot 响应，避免多 Bot 重复回复。
-    if (!shouldHandleReviewGroupCommandForBot({
-      currentBotId: bot.id,
-      currentBotQqUin: botQqUin,
-      mentionedBotQqUins: readMentionedQqUins(event),
-      preferredBotId: await this.findTenantReviewNotificationBot(bot.tenantId).then((candidate) => candidate?.id ?? null),
-    })) {
+    // 私聊转发群不做这层去重：同一群里可能有多个墙号，由 privateForwardMsgIdMap 判定该条转发属于哪个墙号。
+    if (isReviewGroup && !(await this.shouldHandleReviewGroupCommandHere(event, bot, botQqUin, quotedBotSenderQqUin))) {
       return;
     }
 
     try {
-      const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, bot.tenantId);
+      // 一次读取同时拿到审核指令开关与多彩消息开关，避免每条指令多查一次配置。
+      const pluginConfig = await this.readPluginConfigSafe(bot.tenantId);
+      const reviewPluginFlags = pluginConfig ? toReviewPluginFlags(pluginConfig) : null;
+      const pluginBlockedMessage = resolveReviewPluginCommandBlock(command.name, reviewPluginFlags);
+      if (pluginBlockedMessage) {
+        await this.sendGroupMessage(botQqUin, groupId, pluginBlockedMessage);
+        return;
+      }
+      const reviewHelp = buildReviewHelp(reviewPluginFlags, { includePrivateReply: isPrivateReplyGroup });
+      // 审核群消息只用开关本身；配置读取失败按关闭处理。
+      const stylishEnabled = pluginConfig ? readBotStylishSection(pluginConfig).enabled : false;
+
+      // #帮助 / help：私聊里也能发，群里直接给指令清单，不需要 @ 机器人（群里不吃「？」）。
+      if (isReviewGroupHelpCommandText(command.name) || isReviewGroupHelpCommandText(plainText)) {
+        await this.sendGroupMessage(botQqUin, groupId, await this.resolveReviewGroupHelpText(bot, isPrivateReplyGroup));
+        return;
+      }
 
       if (command.name === "全部通过") {
         const result = await approveAllPendingPostsViaBot({
@@ -3940,24 +5451,106 @@ export class OneBotRuntime {
         return;
       }
 
-      if (command.name === "通过") {
-        let displayId = parseDisplayId(command.args);
-        let resolvedFromReply = false;
+      if (command.name === "投票通过") {
+        const displayId = parseDisplayId(command.args);
         if (!displayId) {
-          displayId = await this.tryResolveDisplayIdFromReply(event, botQqUin);
-          resolvedFromReply = displayId !== null;
-        }
-        if (!displayId) {
-          await this.sendGroupMessage(botQqUin, groupId, reviewHelp);
+          await this.sendGroupMessage(botQqUin, groupId, "用法：#投票通过 <竞选编号>");
           return;
         }
-        if (resolvedFromReply && await this.tryHandleQuotedRecallDecision({
-          bot,
+        const result = await reviewCampaignViaBot({
+          queue: this.queue,
+          botQqUin,
           groupId,
           operatorQqUin,
           displayId,
           action: "approve",
-        })) {
+        });
+        await this.sendGroupMessage(botQqUin, groupId, `竞选 #${result.campaign.displayId} 已通过，开始开放投票。`);
+        this.notifyCampaignApproved(result.campaign.id).catch(() => undefined);
+        return;
+      }
+
+      if (command.name === "投票拒绝") {
+        const args = command.args.trim();
+        const tailMatch = args.match(/^(.*?)\s+(\d+)\s*$/);
+        if (!tailMatch || !tailMatch[1] || !tailMatch[2]) {
+          await this.sendGroupMessage(botQqUin, groupId, "用法：#投票拒绝 <理由> <竞选编号>");
+          return;
+        }
+        const comment = tailMatch[1].trim();
+        if (!comment) {
+          await this.sendGroupMessage(botQqUin, groupId, "拒绝必须填写理由");
+          return;
+        }
+        const displayId = Number(tailMatch[2]);
+        const result = await reviewCampaignViaBot({
+          queue: this.queue,
+          botQqUin,
+          groupId,
+          operatorQqUin,
+          displayId,
+          action: "reject",
+          comment,
+        });
+        await this.sendGroupMessage(botQqUin, groupId, `竞选 #${result.campaign.displayId} 已拒绝`);
+        this.notifyCampaignRejected(result.campaign.id, comment).catch(() => undefined);
+        return;
+      }
+
+      // 毕业去向审核：#毕业通过 <编号> / #毕业拒绝 <理由> <编号>
+      if (command.name === "毕业通过") {
+        const displayId = parseDisplayId(command.args);
+        if (!displayId) {
+          await this.sendGroupMessage(botQqUin, groupId, "用法：#毕业通过 <毕业去向编号>");
+          return;
+        }
+        const result = await reviewGraduationViaBot({
+          queue: this.queue,
+          botQqUin,
+          groupId,
+          operatorQqUin,
+          displayId,
+          action: "approve",
+        });
+        await this.sendGroupMessage(botQqUin, groupId, `毕业去向 #${result.graduation.displayId} 已通过`);
+        this.notifyGraduationReviewed(result.graduation.id, "approved").catch(() => undefined);
+        return;
+      }
+
+      if (command.name === "毕业拒绝") {
+        const args = command.args.trim();
+        const tailMatch = args.match(/^(.*?)\s+(\d+)\s*$/);
+        if (!tailMatch || !tailMatch[1] || !tailMatch[2]) {
+          await this.sendGroupMessage(botQqUin, groupId, "用法：#毕业拒绝 <理由> <毕业去向编号>");
+          return;
+        }
+        const comment = tailMatch[1].trim();
+        if (!comment) {
+          await this.sendGroupMessage(botQqUin, groupId, "拒绝必须填写理由");
+          return;
+        }
+        const displayId = Number(tailMatch[2]);
+        const result = await reviewGraduationViaBot({
+          queue: this.queue,
+          botQqUin,
+          groupId,
+          operatorQqUin,
+          displayId,
+          action: "reject",
+          comment,
+        });
+        await this.sendGroupMessage(botQqUin, groupId, `毕业去向 #${result.graduation.displayId} 已拒绝`);
+        this.notifyGraduationReviewed(result.graduation.id, "rejected", comment).catch(() => undefined);
+        return;
+      }
+
+      if (command.name === "通过") {
+        const displayId = parseDisplayId(command.args) ?? notice?.displayId;
+        if (!displayId) {
+          await this.sendGroupMessage(botQqUin, groupId, [
+            "未解析到稿件编号。可发送：#通过 <稿件id>",
+            "或直接回复（引用）审核通知消息，并 @机器人 发送「通过」。",
+          ].join("\n"));
           return;
         }
         const result = await reviewPostViaBot({
@@ -3979,22 +5572,8 @@ export class OneBotRuntime {
         let parsed = parseRejectArgs(command.args);
         if (!parsed) {
           const commentOnly = command.args.trim();
-          const displayIdFromReply = await this.tryResolveDisplayIdFromReply(event, botQqUin);
-          if (!displayIdFromReply) {
-            await this.sendGroupMessage(botQqUin, groupId, reviewHelp);
-            return;
-          }
-          if (await this.tryHandleQuotedRecallDecision({
-            bot,
-            groupId,
-            operatorQqUin,
-            displayId: displayIdFromReply,
-            action: "reject",
-            comment: commentOnly,
-          })) {
-            return;
-          }
-          if (!commentOnly) {
+          const displayIdFromReply = notice?.displayId;
+          if (!displayIdFromReply || !commentOnly) {
             await this.sendGroupMessage(botQqUin, groupId, reviewHelp);
             return;
           }
@@ -4032,7 +5611,14 @@ export class OneBotRuntime {
         if (checked?.healthStatus === "available") {
           await this.resumeWaitingPublishAttemptsForBot(result.bot.id);
         }
-        await this.sendGroupMessage(botQqUin, groupId, formatCookiesRefreshed(result.cookieNames.length, stylishEnabled));
+        // 回复必须和刚做的检测结果一致：不能 cookies 已刷新却告诉用户“刷新成功”，
+        // 随后心跳又播报“cookies 已失效”。
+        const reply = checked?.healthStatus === "available"
+          ? formatCookiesRefreshed(result.cookieNames.length, stylishEnabled)
+          : checked?.healthStatus === "invalid"
+            ? formatCookiesRefreshedInvalid(result.cookieNames.length, checked.healthMessage ?? "登录态检测失败", stylishEnabled)
+            : formatCookiesRefreshedUnverified(result.cookieNames.length, stylishEnabled);
+        await this.sendGroupMessage(botQqUin, groupId, reply);
         return;
       }
 
@@ -4110,10 +5696,21 @@ export class OneBotRuntime {
       }
 
       if (command.name === "回复") {
+        if (!isPrivateReplyGroup) {
+          await this.sendGroupMessage(
+            botQqUin,
+            groupId,
+            privateForwardGroupId
+              ? `私聊消息已转发到群 ${privateForwardGroupId}，请在该群引用消息使用 #回复。`
+              : "当前没有开启私聊转发，无法回复私聊消息。",
+          );
+          return;
+        }
         await this.handlePrivateReply({
           bot,
           botQqUin,
           groupId,
+          operatorQqUin,
           event,
           replyText: command.args,
           stylishEnabled,
@@ -4143,29 +5740,43 @@ export class OneBotRuntime {
           await this.sendGroupMessage(botQqUin, groupId, "发布内容太长，请控制在 1000 字以内");
           return;
         }
-        // 提取消息中的图片
         const imageSegments = extractOneBotImageSegments(event.message);
-        let images: Array<{ name: string; bytes: Uint8Array }> | undefined;
+        if (imageSegments.length > 9) {
+          await this.sendGroupMessage(botQqUin, groupId, "最多 9 张图片");
+          return;
+        }
+        const permit = this.interactionFence.snapshot(bot.tenantId);
+        if (!this.interactionFence.isCurrent(permit)) {
+          await this.sendGroupMessage(botQqUin, groupId, "校园墙已暂停或归档");
+          return;
+        }
+        const key = this.getReviewPublishModeSelectionKey(botQqUin, operatorQqUin);
+        await this.clearReviewPublishModeSelection(key);
+        let staged: { attachments: PostAttachment[]; uploadedKeys: string[] } = { attachments: [], uploadedKeys: [] };
         if (imageSegments.length > 0) {
-          if (imageSegments.length > 9) {
-            await this.sendGroupMessage(botQqUin, groupId, "最多 9 张图片");
+          try {
+            staged = await this.stageReviewPublishAttachments(bot, event, permit);
+          } catch (error) {
+            await this.sendGroupMessage(botQqUin, groupId, toErrorMessage(error));
             return;
           }
-          images = [];
-          const permit = this.interactionFence.snapshot(bot.tenantId);
-          for (const segment of imageSegments) {
-            const source = await this.resolveReviewGroupImageSource(botQqUin, bot.tenantId, permit, segment);
-            images.push({ name: source.fileName || "image.jpg", bytes: source.bytes });
-          }
         }
-        const result = await publishTextDirectViaBot({
+        this.reviewPublishModeSelections.set(key, {
+          tenantId: bot.tenantId,
+          botQqUin,
+          operatorQqUin,
+          groupId,
+          text: publishText,
+          attachments: staged.attachments,
+          uploadedKeys: staged.uploadedKeys,
+          stylishEnabled,
+          createdAt: Date.now(),
+        });
+        await this.sendGroupMessage(
           botQqUin,
           groupId,
-          operatorQqUin,
-          text: publishText,
-          ...(images ? { images } : {}),
-        });
-        await this.sendGroupMessage(botQqUin, groupId, formatBotPublishSuccess(stylishEnabled, result.qzoneTid ?? undefined));
+          "请回复发布方式：\n1️⃣ 直接发布\n2️⃣ 以墙的身份投稿发布\n3️⃣ 取消",
+        );
         return;
       }
 
@@ -4277,20 +5888,82 @@ export class OneBotRuntime {
       }
 
       if (command.name === "撤回") {
-        await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
+        const { operator } = await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
 
-        // 尝试从回复消息中提取 qzoneTid
-        let qzoneTid: string | null = command.args.trim();
-        if (!qzoneTid) {
-          // 如果 #撤回 没有带参数，尝试从回复的 bot 消息中提取
-          qzoneTid = await this.tryResolveQZoneTidFromReply(event, botQqUin);
-        }
-        if (!qzoneTid) {
-          await this.sendGroupMessage(botQqUin, groupId, reviewHelp);
-          return;
-        }
+        // 参数可以是稿件编号（#撤回 164 / #164 / ！164），也可以是 qzoneTid（回复成功消息或手动 tid）
+        const rawArgs = command.args.trim();
+        const parsedDisplayId = parseDisplayId(rawArgs);
+        // 只把 9 位以内的数字当稿件编号，避免把纯数字的长 tid 误当编号
+        const displayIdArg =
+          parsedDisplayId !== null && String(parsedDisplayId).length <= 9 ? parsedDisplayId : null;
+        let qzoneTid: string | null = null;
 
         try {
+          if (displayIdArg !== null) {
+            const post = await prisma.post.findFirst({
+              where: { tenantId: bot.tenantId, displayId: displayIdArg },
+              select: { id: true },
+            });
+            if (!post) {
+              await this.sendGroupMessage(botQqUin, groupId, `没有找到稿件 #${displayIdArg}，请确认编号`);
+              return;
+            }
+            const postRecord = await prisma.post.findFirst({
+              where: { tenantId: bot.tenantId, id: post.id },
+              select: { status: true, manualPublishedAt: true },
+            });
+            // 手动发布的稿件（manual 模式下管理员确认的那批）没有成功的 publishAttempt，
+            // 但它们确实已经发到空间——必须放行到 executePostRecall，
+            // 由 PostRecallNoRecordError 引导「手动删除后回来确认」，而不是误报「还没有发布成功」。
+            const manuallyPublished = (postRecord?.status === "published" || postRecord?.status === "pending_recall")
+              && postRecord.manualPublishedAt !== null;
+            if (!manuallyPublished) {
+              const publishedCount = await prisma.publishAttempt.count({
+                where: { tenantId: bot.tenantId, postId: post.id, status: "succeeded" },
+              });
+              if (publishedCount === 0) {
+                await this.sendGroupMessage(botQqUin, groupId, `稿件 #${displayIdArg} 还没有发布成功，无法撤回`);
+                return;
+              }
+            }
+            const recalled = await executePostRecall({
+              tenantId: bot.tenantId,
+              postId: post.id,
+              actorId: operator.id,
+              logger: this.logger,
+            });
+            const targetCount = recalled.results.length;
+            // 通知作者（群公告由下面的 #撤回 回复承担，避免重复）
+            await this.notifyPostRecalled(post.id, targetCount, { skipGroup: true }).catch((error) => {
+              this.logger.warn({ error, postId: post.id }, "failed to notify post recalled");
+            });
+            await this.sendGroupMessage(
+              botQqUin,
+              groupId,
+              targetCount > 1
+                ? `✅ 已撤回，共处理 ${targetCount} 个发布目标`
+                : formatBotRecallSuccess(stylishEnabled),
+            ).catch((error) => {
+              this.logger.warn({ error, groupId, postId: post.id }, "failed to send recall success message");
+            });
+            return;
+          }
+
+          // 带了参数但解析不出时直接报错，避免误撤回复的消息
+          qzoneTid = sanitizeQZoneTid(rawArgs);
+          if (!qzoneTid && rawArgs) {
+            await this.sendGroupMessage(botQqUin, groupId, "无法识别的参数，请使用 #撤回 <稿件编号>，或回复 #发布 成功消息后使用 #撤回");
+            return;
+          }
+          if (!qzoneTid) {
+            // 如果 #撤回 没有带参数，尝试从回复的 bot 消息中提取
+            qzoneTid = await this.tryResolveQZoneTidFromReply(event, botQqUin);
+          }
+          if (!qzoneTid) {
+            await this.sendGroupMessage(botQqUin, groupId, reviewHelp);
+            return;
+          }
+
           const recall = await runWithActiveTenantLease(prisma, bot.tenantId, async (transaction) => {
             const session = await transaction.botSession.findFirst({
               where: {
@@ -4309,7 +5982,7 @@ export class OneBotRuntime {
             }
             await setQZoneEmotionPrivate({
               targetName: bot.displayName ?? `QQ ${botQqUin}`,
-              externalId: qzoneTid,
+              externalId: qzoneTid!,
               cookies,
             });
             return true;
@@ -4317,16 +5990,184 @@ export class OneBotRuntime {
           if (!recall.active) {
             throw new BotWorkflowError("校园墙已暂停或归档", 409);
           }
-          await this.sendGroupMessage(botQqUin, groupId, formatBotRecallSuccess(stylishEnabled));
+          await this.sendGroupMessage(botQqUin, groupId, formatBotRecallSuccess(stylishEnabled)).catch((error) => {
+            this.logger.warn({ error, groupId, qzoneTid }, "failed to send recall success message");
+          });
         } catch (error) {
-          const message = error instanceof Error ? error.message : "未知错误";
-          await this.sendGroupMessage(botQqUin, groupId, formatBotRecallFailed(message, stylishEnabled));
+          // 只把业务错误原文发到群里；数据库/网络等未预期异常留在日志，避免把诊断信息刷进群
+          const businessMessage = (() => {
+            if (error instanceof PostRecallExecutionError) {
+              return (
+                error.results
+                  .filter((result) => !result.ok)
+                  .map((result) => `${result.targetName}：${result.message}`)
+                  .join("；") || "撤回失败"
+              );
+            }
+            if (
+              error instanceof PostRecallNoRecordError ||
+              error instanceof PostRecallNotSupportedError ||
+              error instanceof BotWorkflowError ||
+              error instanceof QZoneRecallError
+            ) {
+              return error.message;
+            }
+            return "撤回失败，请稍后重试或到后台处理";
+          })();
+          this.logger.warn(
+            {
+              errName: error instanceof Error ? error.name : typeof error,
+              errMessage: error instanceof Error ? error.message : String(error),
+              qzoneTid,
+              displayId: displayIdArg,
+              groupId,
+              botId: bot.id,
+            },
+            "review group recall failed",
+          );
+          await this.sendGroupMessage(botQqUin, groupId, formatBotRecallFailed(businessMessage, stylishEnabled)).catch(
+            () => undefined,
+          );
         }
+        return;
+      }
+
+      if (command.name === "撤回通过" || command.name === "撤回拒绝") {
+        const approving = command.name === "撤回通过";
+        const { operator } = await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
+
+        const onlyId = parseDisplayId(command.args);
+        if (!approving && onlyId) {
+          await this.sendGroupMessage(botQqUin, groupId, `拒绝撤回需要说明理由：请发送 #撤回拒绝 <理由> ${onlyId}`);
+          return;
+        }
+        const parsed = approving ? null : parseRejectArgs(command.args);
+        const comment = parsed?.comment ?? command.args.trim();
+        const quotedId = notice?.recall && (approving || comment) ? notice.displayId : null;
+        const displayId = onlyId ?? parsed?.displayId ?? quotedId;
+        if (!displayId) {
+          await this.sendGroupMessage(botQqUin, groupId, [
+            approving
+              ? "未解析到稿件编号。可发送：#撤回通过 <稿件id>"
+              : "未解析到稿件编号。可发送：#撤回拒绝 <理由> <稿件id>",
+            "或直接回复（引用）撤回申请通知，并 @机器人 发送对应指令。",
+          ].join("\n"));
+          return;
+        }
+
+        const recallPost = await prisma.post.findFirst({
+          where: { tenantId: bot.tenantId, displayId },
+          select: { id: true, status: true, displayId: true },
+        });
+        if (!recallPost) {
+          await this.sendGroupMessage(botQqUin, groupId, `没有找到稿件 #${displayId}，请确认编号`);
+          return;
+        }
+        if (recallPost.status !== "pending_recall") {
+          await this.sendGroupMessage(botQqUin, groupId, `稿件 #${displayId} 当前没有待处理的撤回申请`);
+          return;
+        }
+
+        if (approving) {
+          try {
+            const recalled = await executePostRecall({
+              tenantId: bot.tenantId,
+              postId: recallPost.id,
+              actorId: operator.id,
+              logger: this.logger,
+            });
+            const targetCount = recalled.results.length;
+            // 群里的结果由下面的指令回复承担，这里只通知作者
+            await this.notifyPostRecalled(recallPost.id, targetCount, { skipGroup: true }).catch((error) => {
+              this.logger.warn({ error, postId: recallPost.id }, "failed to notify post recalled");
+            });
+            await this.sendGroupMessage(botQqUin, groupId, formatPostRecalledGroup(displayId, targetCount, stylishEnabled));
+          } catch (error) {
+            const businessMessage = (() => {
+              if (error instanceof PostRecallExecutionError) {
+                return (
+                  error.results
+                    .filter((result) => !result.ok)
+                    .map((result) => `${result.targetName}：${result.message}`)
+                    .join("；") || "撤回失败"
+                );
+              }
+              if (error instanceof PostRecallNoRecordError || error instanceof PostRecallNotSupportedError || error instanceof BotWorkflowError) {
+                return error.message;
+              }
+              return "撤回失败，请稍后重试或到后台处理";
+            })();
+            this.logger.warn(
+              {
+                errName: error instanceof Error ? error.name : typeof error,
+                errMessage: error instanceof Error ? error.message : String(error),
+                displayId,
+                groupId,
+                botId: bot.id,
+              },
+              "review group recall approve failed",
+            );
+            await this.sendGroupMessage(botQqUin, groupId, businessMessage).catch(() => undefined);
+          }
+          return;
+        }
+
+        const rejectReason = comment.trim() || "拒绝撤回申请";
+        const rejected = await runWithActiveTenantLease(prisma, bot.tenantId, async (transaction) => {
+          // 条件更新：校验与写入之间稿件可能已被网页端处理，状态不再是待撤回时放弃。
+          const updated = await transaction.post.updateMany({
+            where: { id: recallPost.id, tenantId: bot.tenantId, status: "pending_recall" },
+            data: {
+              status: "published",
+              recallIgnored: false,
+              recallIgnoredAt: null,
+            },
+          });
+          if (updated.count === 0) {
+            return null;
+          }
+          await transaction.postLog.create({
+            data: {
+              tenantId: bot.tenantId,
+              postId: recallPost.id,
+              actorId: operator.id,
+              oldStatus: "pending_recall",
+              newStatus: "published",
+              comment: rejectReason,
+            },
+          });
+          await writeAuditLog({
+            tenantId: bot.tenantId,
+            actorId: operator.id,
+            action: quotedDecision ? "post.recall.reject" : "bot.recall.reject",
+            targetType: "post",
+            targetId: recallPost.id,
+            detail: {
+              displayId: recallPost.displayId,
+              groupId,
+              comment: rejectReason,
+              ...(quotedDecision ? { source: "review_group_reply" } : {}),
+            },
+          }, transaction);
+          return recallPost;
+        });
+        if (!rejected.active) {
+          throw new BotWorkflowError("校园墙当前不可用", 409);
+        }
+        if (!rejected.value) {
+          await this.sendGroupMessage(botQqUin, groupId, `稿件 #${recallPost.displayId} 的撤回申请刚被处理过，请刷新后确认`);
+          return;
+        }
+        // 这条通知同时发审核群与作者，不再额外补群消息
+        await this.notifyPostRecallRejected(recallPost.id, rejectReason).catch((error) => {
+          this.logger.warn({ error, postId: recallPost.id }, "failed to notify post recall rejected");
+        });
         return;
       }
 
       await this.sendGroupMessage(botQqUin, groupId, reviewHelp);
     } catch (error) {
+      this.logger.warn({ error, botQqUin, groupId }, "review group command handler failed");
       await this.sendGroupMessage(botQqUin, groupId, toErrorMessage(error)).catch(() => undefined);
       // Keep the event pending/failed in the inbox so transient protocol or DB
       // errors are retried instead of being acknowledged as handled.
@@ -4342,8 +6183,43 @@ export class OneBotRuntime {
     if (!bot?.reviewGroupId || bot.reviewGroupId !== groupId) {
       return;
     }
-    await this.sendGroupMessage(botQqUin, groupId, bot.reviewGroupMessageReply || reviewHelp).catch((error) => {
+    const savedReply = bot.reviewGroupMessageReply?.trim();
+    const forwardTarget = resolvePrivateForwardGroupId(bot);
+    const includePrivateReply = forwardTarget !== null && normalizeId(forwardTarget) === normalizeId(bot.reviewGroupId ?? undefined);
+    const reviewHelp = await this.resolveReviewGroupHelpText(bot, includePrivateReply);
+    await this.sendGroupMessage(botQqUin, groupId, reviewHelp).catch((error) => {
       this.logger.warn({ error, botQqUin, groupId }, "failed to send review group auto reply");
+    });
+  }
+
+  /**
+   * 审核群的指令清单：管理员自定义过就照旧用自定义文本；仍是数据库默认文本时改用按插件开关生成的帮助，
+   * 避免默认提示里既缺已启用插件的指令、又宣传已关闭的指令。
+   */
+  private async resolveReviewGroupHelpText(
+    bot: { tenantId: string; reviewGroupId?: string | null; reviewGroupMessageReply?: string | null },
+    includePrivateReply: boolean,
+  ) {
+    const savedReply = bot.reviewGroupMessageReply?.trim();
+    if (savedReply && savedReply !== defaultReviewGroupMessageReply) {
+      return includePrivateReply ? savedReply : stripPrivateReplyHelpLines(savedReply);
+    }
+    return buildReviewHelp(await this.resolveReviewPluginFlags(bot.tenantId), { includePrivateReply });
+  }
+
+  /** 未 @ 的审核群指令只由租户首选审核通知 Bot 响应，避免多墙号重复回复。 */
+  private async shouldHandleReviewGroupCommandHere(
+    event: OneBotMessageEvent,
+    bot: { id: string; tenantId: string },
+    botQqUin: string,
+    quotedBotSenderQqUin: string | null,
+  ) {
+    return shouldHandleReviewGroupCommandForBot({
+      currentBotId: bot.id,
+      currentBotQqUin: botQqUin,
+      mentionedBotQqUins: readMentionedQqUins(event),
+      preferredBotId: await this.findTenantReviewNotificationBot(bot.tenantId).then((candidate) => candidate?.id ?? null),
+      quotedBotSenderQqUin,
     });
   }
 
@@ -4388,7 +6264,7 @@ export class OneBotRuntime {
     delaySeconds,
     suppressAutoReply,
   }: {
-    bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null; reviewGroupId: string | null; userMessageReply: string | null; userMessageReplyCooldownSeconds: number };
+    bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null; reviewGroupId: string | null; privateForwardGroupId?: string | null; userMessageReply: string | null; userMessageReplyCooldownSeconds: number };
     botQqUin: string;
     userQqUin: string;
     userNickname: string;
@@ -4516,7 +6392,7 @@ export class OneBotRuntime {
       return;
     }
 
-    if (buffer.bot.reviewGroupId) {
+    if (resolvePrivateForwardGroupId(buffer.bot)) {
       if (!this.interactionFence.isCurrent(permit)) {
         return;
       }
@@ -4532,7 +6408,7 @@ export class OneBotRuntime {
       }
     }
     if (!buffer.suppressAutoReply && this.shouldSendPrivateAutoReply(buffer.bot.id, buffer.userQqUin, buffer.bot.userMessageReplyCooldownSeconds)) {
-      const stylishEnabled = await readTenantBotStylishMessagesEnabled(prisma, buffer.tenantId);
+      const stylishEnabled = await this.resolveStylishEnabled(buffer.tenantId);
       if (!this.interactionFence.isCurrent(permit)) {
         return;
       }
@@ -4563,6 +6439,7 @@ export class OneBotRuntime {
       this.logger.warn({ error, botId: bot.id }, "failed to increment private message counter");
     });
 
+    // 一个 QQ 号只能绑定一个墙（Campux 的约束），所以 botQqUin 已经能唯一定位租户
     const key = this.getPrivatePostDraftKey(botQqUin, userQqUin);
     let buffer = this.privateForwardBuffers.get(key);
     if (!buffer) {
@@ -4594,7 +6471,17 @@ export class OneBotRuntime {
     }, 60_000);
   }
 
-  private async flushPrivateForwardBuffer(key: string) {
+  private flushPrivateForwardBuffer(key: string): Promise<void> {
+    const existing = this.privateForwardFlushes.get(key);
+    if (existing) return existing;
+    const task = this.executePrivateForwardFlush(key).finally(() => {
+      if (this.privateForwardFlushes.get(key) === task) this.privateForwardFlushes.delete(key);
+    });
+    this.privateForwardFlushes.set(key, task);
+    return task;
+  }
+
+  private async executePrivateForwardFlush(key: string) {
     const buffer = this.privateForwardBuffers.get(key);
     if (!buffer || buffer.messages.length === 0) {
       this.privateForwardBuffers.delete(key);
@@ -4611,63 +6498,69 @@ export class OneBotRuntime {
     const permit = this.interactionFence.snapshot(buffer.tenantId);
 
     try {
-      // 重新获取 bot 信息以获取最新的 reviewGroupId
+      // 重新获取 bot 信息以获取最新的转发群号
       const bot = await findEnabledBot(buffer.botQqUin).catch(() => null);
-      if (!bot?.reviewGroupId) {
+      const forwardGroupId = bot ? resolvePrivateForwardGroupId(bot) : null;
+      if (!forwardGroupId) {
+        // 墙号查不到（停用/重启窗口）：稍后重试；墙号正常但没配转发群 = 明确不转发，直接结束
+        if (!bot) this.requeuePrivateForwardBuffer(key, buffer);
         return;
       }
 
-      // 构建合并转发消息节点
-      const nodes: Array<{
-        type: "node";
-        data: {
-          name: string;
-          uin: string;
-          time?: number;
-          content: OneBotMessageSegment[];
-        };
-      }> = [];
-
-      for (const entry of buffer.messages) {
-        // 如果保留了原始消息段（face/image 等），直接使用；否则降级为纯文本
-        // 合并转发中不支持的段（mface/marketface/markdown）替换为文本提示
-        const rawSegments =
-          entry.segments.length > 0
-            ? entry.segments
-            : [{ type: "text", data: { text: entry.text } }];
-        const content = this.sanitizeForwardSegments(rawSegments);
-
-        nodes.push({
-          type: "node",
-          data: {
-            name: buffer.userNickname,
-            uin: buffer.userQqUin,
-            time: entry.time,
-            content,
-          },
-        });
-      }
-
-      // 使用合并转发发送
+      // 先按原样转发（图片、视频、分享卡片、名片、文件、链接一律不改写）；被协议端明确
+      // 拒收时再退一步，把跨会话发不出去的元素换成文本；两次都拒才降级普通群消息。
+      const forwardUser = { qqUin: buffer.userQqUin, nickname: buffer.userNickname };
+      const attempts = [
+        { label: "原样", nodes: buildForwardNodes(forwardUser, buffer.messages) },
+        { label: "媒体降级", nodes: buildForwardNodes(forwardUser, buffer.messages, { degradeUnsupported: true }) },
+      ];
       let msgId: string | null = null;
-      try {
-        const data = await this.callAction(buffer.botQqUin, "send_group_forward_msg", {
-          group_id: Number(bot.reviewGroupId),
-          messages: nodes,
-        });
-        msgId = this.extractMessageId(data);
-      } catch (error) {
-        // 合并转发失败时降级为普通消息
-        this.logger.warn({ error, botQqUin: buffer.botQqUin, userQqUin: buffer.userQqUin }, "合并转发失败，降级为普通消息发送");
-        const lines = [
-          `📩 ${buffer.userNickname}（${buffer.userQqUin}）发来私聊消息：`,
-          ...buffer.messages.map((entry, i) => `${i + 1}. ${escapeCqCode(entry.text)}`),
+      let resultUnknown = false;
+      for (const attempt of attempts) {
+        try {
+          const data = await this.callAction(buffer.botQqUin, "send_group_forward_msg", {
+            group_id: Number(forwardGroupId),
+            messages: attempt.nodes,
+          });
+          msgId = this.extractMessageId(data);
+          break;
+        } catch (error) {
+          if (!isDefinitiveForwardRejection(error)) {
+            // 超时/断连：可能已送达，交给重试队列，不静默丢弃
+            this.logger.warn({ error, botQqUin: buffer.botQqUin, userQqUin: buffer.userQqUin }, "合并转发结果未知，稍后重试");
+            resultUnknown = true;
+            break;
+          }
+          this.logger.warn({ error, botQqUin: buffer.botQqUin, userQqUin: buffer.userQqUin, mode: attempt.label }, "合并转发被拒绝");
+        }
+      }
+      if (!msgId && resultUnknown) {
+        this.requeuePrivateForwardBuffer(key, buffer);
+        return;
+      }
+      if (!msgId) {
+        // 两次合并转发都被拒：降级为普通群消息，图片保留、at/reply 换成文本
+        const fallbackSegments: OneBotMessageSegment[] = [
+          { type: "text", data: { text: `📩 [QQ ${buffer.userQqUin}] ${buffer.userNickname} 发来私聊消息：` } },
         ];
-        const fallbackData = await this.callAction(buffer.botQqUin, "send_group_msg", {
-          group_id: Number(bot.reviewGroupId),
-          message: lines.join("\n"),
+        buffer.messages.forEach((entry, index) => {
+          const content = sanitizeSegmentsForGroupSend(
+            entry.segments.length > 0 ? entry.segments : [{ type: "text", data: { text: entry.text } }],
+          );
+          fallbackSegments.push({ type: "text", data: { text: `\n\n${index + 1}. ` } });
+          fallbackSegments.push(...content);
         });
-        msgId = this.extractMessageId(fallbackData);
+        try {
+          const fallbackData = await this.callAction(buffer.botQqUin, "send_group_msg", {
+            group_id: Number(forwardGroupId),
+            message: fallbackSegments,
+          });
+          msgId = this.extractMessageId(fallbackData);
+        } catch (fallbackError) {
+          this.logger.warn({ error: fallbackError, botQqUin: buffer.botQqUin, userQqUin: buffer.userQqUin }, "降级群发失败，稍后重试");
+          this.requeuePrivateForwardBuffer(key, buffer);
+          return;
+        }
       }
 
       if (msgId && this.interactionFence.isCurrent(permit)) {
@@ -4679,90 +6572,82 @@ export class OneBotRuntime {
   }
 
   /**
-   * 清理合并转发节点中可能不被 QQ 支持的段。
-   * mface（商城表情/超级表情）、marketface image、markdown 等在合并转发中可能显示为
-   * "此消息不支持查看"。将这些段替换为文本提示，保留其他段不变。
+   * 转发失败后把整段缓冲放回队列稍后重试，避免私聊消息被静默丢弃。
+   * 只有在超过重试上限时才放弃并记 error 日志（运维可在日志里看到）。
    */
-  private sanitizeForwardSegments(segments: OneBotMessageSegment[]): OneBotMessageSegment[] {
-    return segments.flatMap((seg) => {
-      // mface 类型段（商城表情/超级表情）
-      if (seg.type === "mface") {
-        const summary = String(seg.data?.summary ?? "[超级表情]");
-        return [{ type: "text", data: { text: `[${summary}]` } }];
-      }
-      // image 中的 marketface（商城表情以 image 段上报）
-      if (seg.type === "image" && String(seg.data?.file ?? "") === "marketface") {
-        const summary = String(seg.data?.summary ?? "[商城表情]");
-        return [{ type: "text", data: { text: `[${summary}]` } }];
-      }
-      // markdown 段在双层合并转发中无法发送
-      if (seg.type === "markdown") {
-        return [{ type: "text", data: { text: "[Markdown消息]" } }];
-      }
-      return [seg];
-    });
+  private requeuePrivateForwardBuffer(key: string, buffer: PrivateForwardBuffer) {
+    if (this.closing) {
+      this.logger.warn(
+        { botQqUin: buffer.botQqUin, userQqUin: buffer.userQqUin, messageCount: buffer.messages.length },
+        "服务关闭中，私聊转发停止重试",
+      );
+      return;
+    }
+    const attempts = (buffer.attempts ?? 0) + 1;
+    if (attempts > 3) {
+      this.logger.error(
+        { botQqUin: buffer.botQqUin, userQqUin: buffer.userQqUin, messageCount: buffer.messages.length },
+        "私聊消息转发重试 3 次仍失败，已放弃（消息内容见上一条 warn 日志）",
+      );
+      return;
+    }
+    // 期间同一用户又发了新消息：把旧消息并到新缓冲前面，避免覆盖新缓冲造成新的丢消息
+    const existing = this.privateForwardBuffers.get(key);
+    if (existing) {
+      // 并入新缓冲时把已用掉的重试次数带过去，否则反复来新消息会让旧批次无限重试、
+      // 永远到不了失败上限，也不会留下 error 日志。
+      existing.messages = [...buffer.messages, ...existing.messages];
+      existing.attempts = Math.max(existing.attempts ?? 0, attempts);
+      return;
+    }
+    buffer.attempts = attempts;
+    if (buffer.timer) clearTimeout(buffer.timer);
+    buffer.timer = setTimeout(() => {
+      this.flushPrivateForwardBuffer(key).catch((error) => {
+        this.logger.warn({ error, botQqUin: buffer.botQqUin, userQqUin: buffer.userQqUin }, "私聊消息转发重试失败");
+      });
+    }, 30_000);
+    this.privateForwardBuffers.set(key, buffer);
   }
 
-  private async tryResolveDisplayIdFromReply(event: OneBotMessageEvent, botQqUin: string): Promise<number | null> {
+  /**
+   * 取回当前消息引用的被引用消息（get_msg）。
+   * 仅在存在 reply 段且消息文本非空时调用 get_msg；失败或无引用时返回 null。
+   */
+  private async fetchQuotedReplyMessage(event: OneBotMessageEvent, botQqUin: string, plainText: string): Promise<QuotedReplyPayload | null> {
+    if (!plainText.trim()) {
+      return null;
+    }
     try {
-      const replyId = (() => {
-        if (typeof event.raw_message === "string") {
-          const m = event.raw_message.match(/\[CQ:reply,id=(\d+)(?:,.*)?\]/);
-          if (m) return m[1];
-        }
-        if (Array.isArray(event.message)) {
-          for (const seg of event.message as any[]) {
-            if (!seg || typeof seg !== "object") continue;
-            if (seg.type === "reply") {
-              const id = seg.data?.id ?? seg.data?.msg_id ?? seg.data?.message_id;
-              if (id) return String(id);
-            }
-          }
-        }
-        if (event.message_id) {
-          return String(event.message_id);
-        }
-        return null;
-      })();
-
+      // 只解析真正的 reply 段；不要回退到 event.message_id（那是当前消息，不是被引用的审核通知）。
+      const replyId = this.extractReplyMessageId(event);
       if (!replyId) {
         return null;
       }
 
       const data = await this.callAction(botQqUin, "get_msg", { message_id: replyId }).catch(() => null);
       if (!data) return null;
-
-      // Verify the replied message was sent by the bot itself
-      const sender = (data as any).sender ?? (data as any).user ?? null;
-      const senderId = sender
-        ? normalizeId(sender.user_id ?? sender.userId ?? sender.uin ?? sender.qq ?? sender.id)
-        : null;
-      if (!senderId || senderId !== botQqUin) {
-        return null;
-      }
-
-      // data may contain `message` (array) or `raw_message` or `message` string
-      let text = "";
-      if (Array.isArray((data as any).message)) {
-        text = (data as any).message
-          .map((seg: any) => (seg?.type === "text" ? seg?.data?.text ?? "" : ""))
-          .join("");
-      } else if (typeof (data as any).message === "string") {
-        text = (data as any).message;
-      } else if (typeof (data as any).raw_message === "string") {
-        text = (data as any).raw_message;
-      }
-
-      if (!text) return null;
-
-      // Try to extract displayId from notification text: prefer `编号：#123` then `#123`
-      const m = text.match(/(?:编号：#|#)(\d+)\b/);
-      if (!m) return null;
-      const id = Number(m[1]);
-      return Number.isInteger(id) && id > 0 ? id : null;
-    } catch (error) {
+      return readQuotedReplyPayload(data);
+    } catch {
       return null;
     }
+  }
+
+  /** 按 QQ 号查找已登记的墙号账号（任意租户，无论当前是否启用）。 */
+  private async findBotAccountByQqUin(qqUin: string): Promise<{ id: string; tenantId: string } | null> {
+    if (!qqUin) {
+      return null;
+    }
+    return prisma.botAccount.findFirst({
+      where: {
+        platform: "onebot",
+        qqUin: BigInt(qqUin),
+      },
+      select: {
+        id: true,
+        tenantId: true,
+      },
+    });
   }
 
   private async tryResolveQZoneTidFromReply(event: OneBotMessageEvent, botQqUin: string): Promise<string | null> {
@@ -4817,9 +6702,8 @@ export class OneBotRuntime {
 
       if (!text) return null;
 
-      // Extract qzoneTid from pattern `tid:xxxxx`
-      const m = text.match(/tid:(\S+)/);
-      return m ? (m[1] ?? null) : null;
+      // Extract qzoneTid from pattern `tid:xxxxx`（发布成功消息里是 `(tid:xxx)`，不能把结尾括号带进去）
+      return extractQZoneTidFromMessageText(text);
     } catch (error) {
       return null;
     }
@@ -4840,11 +6724,12 @@ export class OneBotRuntime {
     pending.resolve(response);
   }
 
-  private findConnection(botQqUin: string) {
+  private findConnection(botQqUin: string, binding?: { tenantId: string; botAccountId: string }) {
     const candidates = Array.from(this.connections).filter((connection) => (
       connection.selfId === botQqUin
       && connection.socket.readyState === 1
       && this.interactionFence.isCurrent(connection.permit)
+      && (!binding || (connection.tenantId === binding.tenantId && connection.botAccountId === binding.botAccountId))
     ));
     candidates.sort((left, right) => {
       const healthyDelta = Number(this.isHealthyConnection(right)) - Number(this.isHealthyConnection(left));
@@ -4885,18 +6770,31 @@ export class OneBotRuntime {
   }
 
   private async ensureConnectionTenantActive(connection: OneBotConnection) {
-    if (
-      this.connections.has(connection)
-      && this.interactionFence.isCurrent(connection.permit)
-      && await isTenantRuntimeActive(prisma, connection.tenantId)
-      && this.connections.has(connection)
-      && this.interactionFence.isCurrent(connection.permit)
-    ) {
-      return true;
+    if (!this.connections.has(connection)) {
+      // Superseded by a reconnect (or closed) — only this socket dies.
+      connection.socket.close?.(1008, "connection stale");
+      return false;
     }
-    this.disconnectTenant(connection.tenantId);
-    this.logger.info({ tenantId: connection.tenantId, botAccountId: connection.botAccountId }, "onebot interaction blocked for inactive tenant");
-    return false;
+    const tenantActive = await isTenantRuntimeActive(prisma, connection.tenantId);
+    // Re-read the registration and the fence AFTER the await: a reconnect may
+    // have replaced this socket while the DB probe was in flight, which makes
+    // both probe inputs stale for it. Acting on a stale "tenant-gone" verdict
+    // would deactivate the renewed fence and kill the fresh socket.
+    if (!this.connections.has(connection)) {
+      connection.socket.close?.(1008, "connection superseded");
+      return false;
+    }
+    const verdict = classifyConnectionLiveness({
+      present: true,
+      fenceCurrent: this.interactionFence.isCurrent(connection.permit),
+      tenantActive,
+    });
+    if (verdict === "tenant-gone") {
+      void this.disconnectTenant(connection.tenantId);
+      this.logger.info({ tenantId: connection.tenantId, botAccountId: connection.botAccountId }, "onebot interaction blocked for inactive tenant");
+      return false;
+    }
+    return true;
   }
 
   private async markBotSeen(connection: OneBotConnection) {
@@ -4945,6 +6843,7 @@ export class OneBotRuntime {
     bot,
     botQqUin,
     groupId,
+    operatorQqUin,
     event,
     replyText,
     stylishEnabled,
@@ -4952,6 +6851,7 @@ export class OneBotRuntime {
     bot: { id: string; tenantId: string; qqUin: bigint; displayName?: string | null; reviewGroupId: string | null };
     botQqUin: string;
     groupId: string;
+    operatorQqUin: string;
     event: OneBotMessageEvent;
     replyText: string;
     stylishEnabled: boolean;
@@ -4968,8 +6868,37 @@ export class OneBotRuntime {
       return;
     }
 
-    const target = this.privateForwardMsgIdMap.get(replyToMsgId);
+    let target = this.privateForwardMsgIdMap.get(`${botQqUin}:${replyToMsgId}`);
     if (!target) {
+      // 映射只在内存里，部署/重启后清空；这里从被引用的消息本身还原用户，恢复历史卡片。
+      const recovered = await this.resolvePrivateReplyTargetFromQuoted(botQqUin, replyToMsgId);
+      if (recovered.status === "not-mine") {
+        // 卡片是同一转发群里别的墙号发的：对方会自己处理，本墙号不要抢答。
+        return;
+      }
+      if (recovered.status === "recovered") {
+        target = {
+          tenantId: bot.tenantId,
+          userQqUin: recovered.qqUin,
+          userNickname: recovered.nickname,
+          botQqUin,
+        };
+        // 补写映射：同一张卡片被连续回复时不必每次都走协议反查。
+        this.storePrivateForwardMapping(replyToMsgId, bot.tenantId, recovered.qqUin, recovered.nickname, botQqUin);
+        this.logger.info(
+          { botQqUin, replyToMsgId, userQqUin: recovered.qqUin },
+          "私聊转发映射缺失，已按被引用消息还原用户",
+        );
+      }
+    }
+    if (!target) {
+      // 多墙号共用转发群时，未命中也只让本墙首选通知墙号回一次，避免每个墙号各发一条错误。
+      const preferredBotId = await this.findTenantReviewNotificationBot(bot.tenantId)
+        .then((candidate) => candidate?.id ?? null)
+        .catch(() => null);
+      if (preferredBotId !== null && preferredBotId !== bot.id) {
+        return;
+      }
       await this.sendGroupMessage(botQqUin, groupId, formatPrivateReplyNoTarget(stylishEnabled));
       return;
     }
@@ -4977,6 +6906,8 @@ export class OneBotRuntime {
       // 不是当前 bot 转发的消息，跳过；对应 bot 也会收到此命令并处理
       return;
     }
+    // 转发群可能包含非审核员：只对被引用消息所属墙号校验审核员身份。
+    await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
 
     await this.sendPrivateMessage(botQqUin, target.userQqUin, formatPrivateReplyReceived(text, stylishEnabled));
     await this.sendGroupMessage(botQqUin, groupId, formatPrivateReplySent(target.userNickname, target.userQqUin, stylishEnabled));
@@ -4990,6 +6921,55 @@ export class OneBotRuntime {
     });
   }
 
+  /**
+   * 映射缺失时，从被引用的那条群消息反查私聊用户。
+   *
+   * 只接受「本墙号自己发的消息」：既避免别人伪造 `📩 昵称（QQ）` 头部让机器人私聊陌生人，
+   * 也让多墙号共用转发群时各墙号只认自己的转发。
+   */
+  private async resolvePrivateReplyTargetFromQuoted(
+    botQqUin: string,
+    replyToMsgId: string,
+  ): Promise<
+    | { status: "recovered"; qqUin: string; nickname: string }
+    | { status: "not-mine" }
+    | { status: "unresolved" }
+  > {
+    try {
+      const quoted = await this.callAction(botQqUin, "get_msg", { message_id: replyToMsgId }).catch(() => null);
+      if (!quoted) {
+        return { status: "unresolved" };
+      }
+      // 别的墙号发的卡片：本墙号应当保持沉默，不能回「请先引用」误导管理员。
+      if (readMessageSenderQq(quoted) !== botQqUin) {
+        return { status: "not-mine" };
+      }
+
+      // 情况 1：被引用的是合并转发卡片 —— 取回节点，用首个非本墙号节点作为用户。
+      const forwardId = findForwardMessageId((quoted as any).message);
+      if (forwardId) {
+        const payload = await this.callAction(botQqUin, "get_forward_msg", { id: forwardId }).catch(() => null);
+        for (const node of readForwardNodes(payload)) {
+          const identity = readForwardNodeIdentity(node);
+          if (identity && identity.qqUin !== botQqUin) {
+            return { status: "recovered", qqUin: identity.qqUin, nickname: identity.nickname };
+          }
+        }
+      }
+
+      // 情况 2：合并转发被降级成普通消息，正文以 `📩 昵称（QQ）发来私聊消息：` 开头。
+      const text = readSegmentText((quoted as any).message) || readSegmentText((quoted as any).raw_message);
+      const header = parsePrivateForwardHeader(text);
+      if (header && header.qqUin !== botQqUin) {
+        return { status: "recovered", qqUin: header.qqUin, nickname: header.nickname };
+      }
+      return { status: "unresolved" };
+    } catch (error) {
+      this.logger.warn({ error, botQqUin, replyToMsgId }, "反查被引用的转发消息失败");
+      return { status: "unresolved" };
+    }
+  }
+
   private storePrivateForwardMapping(msgId: string, tenantId: string, userQqUin: string, userNickname: string, botQqUin: string) {
     if (this.privateForwardMsgIdMap.size >= OneBotRuntime.MAX_FORWARD_MSG_ID_MAP_SIZE) {
       // 删除最早的一条记录
@@ -4998,15 +6978,27 @@ export class OneBotRuntime {
         this.privateForwardMsgIdMap.delete(firstKey);
       }
     }
-    this.privateForwardMsgIdMap.set(msgId, { tenantId, userQqUin, userNickname, botQqUin });
+    // 同一个群可能被多个墙号转发，消息 ID 只在单个墙号内唯一，必须带上墙号做键。
+    this.privateForwardMsgIdMap.set(`${botQqUin}:${msgId}`, { tenantId, userQqUin, userNickname, botQqUin });
   }
 
   private extractMessageId(data: unknown): string | null {
-    if (data && typeof data === "object") {
-      const d = data as Record<string, unknown>;
-      if (d.message_id !== undefined) {
-        return String(d.message_id);
+    if (!data || typeof data !== "object") {
+      return null;
+    }
+    const d = data as Record<string, unknown>;
+    if (d.message_id !== undefined && d.message_id !== null) {
+      return String(d.message_id);
+    }
+    if (d.data && typeof d.data === "object") {
+      // 嵌套里有可用 ID 才返回；否则继续走本层的 real_id 回退。
+      const nested = this.extractMessageId(d.data);
+      if (nested !== null) {
+        return nested;
       }
+    }
+    if (d.real_id !== undefined && d.real_id !== null) {
+      return String(d.real_id);
     }
     return null;
   }
@@ -5180,6 +7172,20 @@ function getHeaderValue(value: string | string[] | undefined) {
   return value ?? null;
 }
 
+/**
+ * 去掉不影响命令正文的 CQ 段（引用/合并转发等）。
+ * 用空格替换而不是删除，避免命令与稿件编号被粘在一起（如
+ * `#通过[CQ:reply,id=1]6724` → `#通过6724`）。
+ */
+export function stripReviewCommandCqNoise(input: string) {
+  return input
+    .replace(/\[CQ:reply,[^\]]*\]/gi, " ")
+    .replace(/\[CQ:forward,[^\]]*\]/gi, " ")
+    .replace(/\[CQ:json,[^\]]*\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function extractPlainText(event: OneBotMessageEvent) {
   if (Array.isArray(event.message)) {
     return event.message
@@ -5190,10 +7196,10 @@ function extractPlainText(event: OneBotMessageEvent) {
       .join("");
   }
   if (typeof event.message === "string") {
-    return event.message;
+    return stripReviewCommandCqNoise(event.message);
   }
   if (typeof event.raw_message === "string") {
-    return event.raw_message;
+    return stripReviewCommandCqNoise(event.raw_message);
   }
   return "";
 }
@@ -5229,11 +7235,19 @@ export function shouldHandleReviewGroupCommandForBot(input: {
   currentBotQqUin: string;
   mentionedBotQqUins: string[];
   preferredBotId: string | null;
+  /** 被引用消息的发送者是本系统登记的墙号时，传入其 QQ 号；否则传 null */
+  quotedBotSenderQqUin?: string | null;
 }) {
   const mentioned = input.mentionedBotQqUins;
   if (mentioned.length > 0) {
+    // QQ 回复会自动 @ 被引用消息的发送者，叠加手动 @ 另一个墙号时会出现多个被 @ 的墙号；
+    // 此时只让被引用消息所属的墙号处理，避免重复回复与「未解析到稿件编号」误报。
+    if (input.quotedBotSenderQqUin && mentioned.includes(input.quotedBotSenderQqUin)) {
+      return input.quotedBotSenderQqUin === input.currentBotQqUin;
+    }
     return mentioned.includes(input.currentBotQqUin);
   }
+  // 未 @ 任何墙号时，默认由首选审核通知墙号应答（与「通知墙号」设置保持一致）。
   return input.preferredBotId === null || input.preferredBotId === input.currentBotId;
 }
 
@@ -5242,7 +7256,7 @@ function escapeRegex(value: string) {
 }
 
 function normalizeCommandInput(input: string) {
-  return input.replace(/\[CQ:at,qq=\d+\]/g, "").trim();
+  return stripReviewCommandCqNoise(input.replace(/\[CQ:at,qq=\d+\]/g, ""));
 }
 
 export function parseCommand(input: string) {
@@ -5326,6 +7340,28 @@ export function parseReviewGroupCommand(input: string, allowBare = false) {
   return null;
 }
 
+/**
+ * @机器人 的简写审核命令（过/通过/拒/拒绝）。
+ * 只去掉 CQ at 段；args 保留原文，拒绝理由中的标点不得被改写。
+ * 命令词后必须是结尾、空白或标点，避免「通过率」「拒绝率」被当成命令。
+ * 「通过！6724」等混排由后续 parseDisplayId / parseRejectArgs 处理。
+ */
+export function parseReviewGroupShortCommand(input: string): { name: string; args: string } | null {
+  const withoutAt = stripReviewCommandCqNoise(
+    input.replace(/\[CQ:at,qq=\d+\]/g, ""),
+  );
+  // 长词优先；(?![\p{L}\p{N}_]) 拒绝与后续汉字/字母/数字粘连
+  const approve = withoutAt.match(/^(通过|过)(?![\p{L}\p{N}_])([\s\S]*)$/u);
+  if (approve) {
+    return { name: "通过", args: (approve[2] ?? "").trim() };
+  }
+  const reject = withoutAt.match(/^(拒绝|拒)(?![\p{L}\p{N}_])([\s\S]*)$/u);
+  if (reject) {
+    return { name: "拒绝", args: (reject[2] ?? "").trim() };
+  }
+  return null;
+}
+
 export function shouldNotifyReviewGroupAfterPrivatePostCreate(post: { status: string }) {
   return post.status === "pending_approval";
 }
@@ -5338,9 +7374,14 @@ export function isPrivatePostAiIntakeActive(configured: boolean, llmAvailable: b
   return configured && llmAvailable;
 }
 
-export function shouldRunPrivatePostKeywordCommand(aiIntakeEnabled: boolean) {
-  void aiIntakeEnabled;
-  return true;
+export function shouldRunPrivatePostKeywordCommand(
+  _aiIntakeEnabled: boolean,
+  text = "",
+  group: PrivatePostKeywordName = "start",
+  keywords: PrivatePostKeywords = DEFAULT_PRIVATE_POST_KEYWORDS,
+) {
+  if (/^[#＃/]/.test(text.trim())) return true;
+  return DEFAULT_PRIVATE_POST_KEYWORDS[group].every((word) => keywords[group].includes(word));
 }
 
 export function resolvePrivatePostSemanticAction(semantic: PrivatePostSemanticResult | undefined) {
@@ -5364,6 +7405,97 @@ export function shouldAppendPrivatePostContentForSemantic(semantic: PrivatePostS
     return false;
   }
   return semantic.action === "none" || semantic.intent === "post";
+}
+
+/**
+ * 私聊投稿的统一提交闸门：`#结束`（进入二次确认）与最终提交必须共用同一套规则。
+ * 返回需要提示给用户的原因，null 表示可以继续。
+ * 旧实现只在最终提交时要求正文，纯图片草稿能一路走到「确认」，点确认才报错，
+ * 而报错后草稿仍停在确认态，用户又无法补正文——这就是循环的根源。
+ */
+export function privatePostSubmitBlockReason(text: string, attachmentCount: number, aiIntakeEnabled = false) {
+  const trimmed = text.trim();
+  if (trimmed.length > 1_000) {
+    return aiIntakeEnabled
+      ? "正文太长了，请控制在 1000 字以内，再确认提交。"
+      : "正文太长了，请控制在 1000 字以内，再发「结束」。";
+  }
+  // 纯图片在预览和提交前由 resolvePrivatePostSubmissionText 补齐正文。
+  if (!trimmed) {
+    return aiIntakeEnabled
+      ? "私聊投稿必须带正文：先发一段文字，再确认提交。"
+      : "私聊投稿必须带正文：先发一段文字，再发「结束」。";
+  }
+  return null;
+}
+
+/**
+ * 等待确认时，这条消息是否该当作「补充内容」写进稿件。
+ * 只有 #/！ 开头的命令交给既有分发，其余有文字或图片的消息一律追加，
+ * 否则用户按提示补正文时会被反复要求确认（旧实现的死循环）。
+ */
+/**
+ * 默认确认词表支持的短回复，避免把确认意图写入正文。
+ */
+export function isPrivatePostBareConfirmPhrase(text: string) {
+  const normalized = text.trim().replace(/[\s，。！？!?,.；;：:、~～]/g, "").toLowerCase();
+  if (!normalized || normalized.length > 8) {
+    return false;
+  }
+  return /^(?:确认|确认发布|确定|好的?|好滴|行|可以|没问题|发布|提交|发出去|就这样|是的?|对的?|嗯+|收到|ok|okay|yes)$/.test(normalized);
+}
+
+const PRIVATE_POST_COMMAND_NAMES = new Set([
+  "确认",
+  "取消",
+  "取消提交",
+  "取消本次投稿",
+  "撤回",
+  "撤销",
+  "结束",
+  "完成",
+  "帮助",
+  "投稿",
+  "匿名",
+  "实名",
+  "重来",
+  "重新开始",
+  "注册账号",
+  "重置密码",
+]);
+
+/** 是否是真命令（按名字白名单），`#校园活动 明晚七点集合` 这种话题正文不算。 */
+export function isPrivatePostCommandText(text: string) {
+  const trimmed = text.trim();
+  const command = parseCommand(trimmed) ?? parseCommand(trimmed.replace(/^[！!／]/, "#"));
+  if (!command) {
+    return false;
+  }
+  return PRIVATE_POST_COMMAND_NAMES.has(command.name);
+}
+
+export function shouldAppendPrivatePostContentWhileAwaitingConfirmation(input: {
+  text: string;
+  imageCount: number;
+  aiIntakeEnabled: boolean;
+  semantic?: PrivatePostSemanticResult | undefined;
+}) {
+  const trimmed = input.text.trim();
+  if (isPrivatePostCommandText(trimmed)) {
+    return false;
+  }
+  if (input.imageCount > 0) {
+    return true;
+  }
+  if (!trimmed) {
+    return false;
+  }
+  // 「确认 / 好的 / 发布」在两种模式下都是确认意图，不能当成正文吞掉；
+  // AI 模式的语义识别偶尔把这类短句判成正文，这里兜一层。
+  if (isPrivatePostBareConfirmPhrase(trimmed)) {
+    return false;
+  }
+  return input.aiIntakeEnabled ? shouldAppendPrivatePostContentForSemantic(input.semantic) : true;
 }
 
 export function shouldApplyPrivatePostSemanticText(semantic: PrivatePostSemanticResult | undefined) {
@@ -5422,6 +7554,7 @@ function parsePrivateCommand(input: string) {
 }
 
 export function isPrivateHelpCommandText(input: string) {
+  if (isHelpCommandText(input)) return true;
   const normalized = input
     .trim()
     .replace(/^(?:#|＃|\/)\s*/, "")
@@ -5430,14 +7563,55 @@ export function isPrivateHelpCommandText(input: string) {
   return /^(?:命令|命令提示|指令|指令提示|帮助|帮助菜单|菜单|功能|功能菜单|查看命令|查看指令|有什么命令|有哪些命令|有什么指令|有哪些指令)$/.test(normalized);
 }
 
-function parseDisplayId(args: string) {
-  const id = Number(args.trim());
+/**
+ * 帮助指令：`帮助`/`help`/`指令`/`命令`/`菜单`/`说明`，带 `#`、`＃`、`/` 前缀也行。
+ * 私聊里单独一个 `?`/`？` 也算，用于随时查看指令清单，不依赖自动回复的冷却与关键词配置。
+ * 审核群不走问号：群里「？」多是在追问稿件编号/结果，一问就刷一份清单属于误触发，
+ * 所以审核群一侧改为 `allowQuestionMark: false`（见 isReviewGroupHelpCommandText）。
+ */
+const HELP_COMMAND_WORDS = ["帮助", "help", "指令", "命令", "菜单", "说明"];
+
+export function isHelpCommandText(text: string, options: { allowQuestionMark?: boolean } = {}) {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (trimmed === "?" || trimmed === "？") {
+    return options.allowQuestionMark !== false;
+  }
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/^[#＃/]+\s*/, "")
+    .replace(/[\s，。！？!?,、~～…]+$/g, "")
+    .trim();
+  return HELP_COMMAND_WORDS.includes(normalized);
+}
+
+/**
+ * 审核群的帮助触发词：同私聊，但**不吃单独的「？」「?」**。
+ * 审核群里一个问号通常是在追问某条稿件的处理结果，直接把整份指令清单刷进群会淹没对话。
+ * 想查清单请发「帮助」「help」「#帮助」。
+ */
+export function isReviewGroupHelpCommandText(text: string) {
+  return isHelpCommandText(text, { allowQuestionMark: false });
+}
+
+export function parseDisplayId(args: string) {
+  // 整段必须是独立编号，仅允许前后粘连明确支持的标点/前缀：
+  // "6724"、"！6724"、"6724！"、"#6724"、"#6724！"
+  // 拒绝 "abc123"、"误操作 6724" 等夹杂普通文本的输入。
+  const match = args.trim().match(/^[#＃！!]?\s*(\d+)\s*[！!]?$/);
+  if (!match?.[1]) {
+    return null;
+  }
+  const id = Number(match[1]);
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-function parseRejectArgs(args: string) {
-  const match = args.trim().match(/^(.*\S)\s+(\d+)$/);
-  if (!match) {
+export function parseRejectArgs(args: string) {
+  // 兼容尾部标点：#拒绝 理由 6724！
+  const match = args.trim().match(/^(.*\S)\s+#?(\d+)[！!。．]*$/);
+  if (!match?.[1] || !match[2]) {
     return null;
   }
   const comment = match[1];
@@ -5542,8 +7716,22 @@ function extractCookiesFromActionData(data: unknown) {
 }
 
 function toErrorMessage(error: unknown) {
-  if (error instanceof Error) {
+  if (error instanceof BotWorkflowError) {
     return error.message;
+  }
+  if (error instanceof Error) {
+    const message = error.message;
+    // Dependency/driver failures: same user-facing copy as unexpected errors.
+    if (
+      message.includes("Transaction API error")
+      || message.includes("expired transaction")
+      || message.includes("Invalid `prisma.")
+      || message.includes("Connection")
+    ) {
+      return "系统繁忙，请稍后再试";
+    }
+    // Unexpected Error: do not leak internals into QQ chats; callers should log.
+    return "系统繁忙，请稍后再试";
   }
   return "Bot 命令处理失败";
 }
@@ -5556,10 +7744,6 @@ function formatQZoneAutoRefreshReason(reason: string) {
     return "发布前发现登录态不可用";
   }
   return "定时检测发现登录态失效";
-}
-
-function isTransactionSerializationFailure(value: unknown) {
-  return isPrismaKnownRequestError(value) && value.code === "P2034";
 }
 
 function normalizeImageFileName(value: unknown) {

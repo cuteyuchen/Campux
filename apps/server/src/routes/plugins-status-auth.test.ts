@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import Fastify from "fastify";
 import { createPluginRegistry } from "@campux/plugin";
 import type { CampuxPlugin } from "@campux/plugin";
+import * as tenantPlugins from "../lib/tenant-plugin-config";
 import { registerPluginRoutes } from "./plugins";
 
 const source = readFileSync(new URL("./plugins.ts", import.meta.url), "utf8");
@@ -24,7 +25,9 @@ describe("global plugin status permission boundary", () => {
     );
     expect(patchHandler).toContain("auth.requireSystemOperator(request, reply)");
     expect(source).toContain("requireSystemOperator");
-    expect(patchHandler).not.toContain('requireReadyTenant(request, reply, "admin")');
+    const registryBranch = patchHandler.slice(patchHandler.indexOf("await auth.requireSystemOperator"));
+    expect(registryBranch).not.toContain('requireReadyTenant(request, reply, "admin")');
+    expect(registryBranch).toContain("pluginRegistry.setStatus(params.name, body.status)");
   });
 
   test("read-only plugin APIs still allow tenant admin", () => {
@@ -50,7 +53,7 @@ describe("global plugin status permission boundary", () => {
 
     registerPluginRoutes(app, registry, {
       requireReadyTenant: async (_request, _reply, role) =>
-        ({ user: { systemRole: null }, selectedMembership: { role } }) as never,
+        ({ user: { systemRole: null }, selectedTenant: { id: "wall-1" }, selectedMembership: { role } }) as never,
       requireSystemOperator: async (_request, reply) => {
         if (sessionMode !== "system_operator") {
           reply.code(403);
@@ -66,6 +69,7 @@ describe("global plugin status permission boundary", () => {
       reply.status(statusCode >= 400 ? statusCode : 500).send({ message: (error as Error).message });
     });
 
+    const readConfig = spyOn(tenantPlugins, "readTenantPluginConfig").mockResolvedValue(tenantPlugins.defaultTenantPluginConfig);
     try {
       sessionMode = "system_operator";
       const allowed = await app.inject({
@@ -88,8 +92,11 @@ describe("global plugin status permission boundary", () => {
 
       const list = await app.inject({ method: "GET", url: "/api/admin/plugins" });
       expect(list.statusCode).toBe(200);
-      expect(list.json().plugins[0]).toMatchObject({ status: "disabled" });
+      expect(list.json().plugins[0]).toMatchObject({ status: "disabled", scope: "global" });
+      expect(list.json().plugins).toContainEqual(expect.objectContaining({ name: "campux-plugin-markdown-render", scope: "tenant" }));
+      expect(readConfig).toHaveBeenCalledWith(expect.anything(), "wall-1");
     } finally {
+      readConfig.mockRestore();
       await app.close();
     }
   });

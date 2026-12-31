@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent } from "react";
 import type { TenantSummary } from "@campux/domain";
 import { FONT_OPTIONS, IMAGE_UPLOAD_SOURCE_HARD_MAX_SIZE_MB, isDefaultFont } from "@campux/domain";
-import { ChevronDownIcon, ImagePlusIcon, LoaderIcon, MegaphoneIcon, SendIcon } from "lucide-react";
+import { ChevronDownIcon, ImagePlusIcon, LightbulbIcon, LoaderIcon, MegaphoneIcon, SendIcon, XIcon } from "lucide-react";
+import { toast } from "sonner";
+import { api } from "@/lib/api";
 import { defaultMetadata } from "@/lib/app-model";
 import { canAcceptAttachmentSelection } from "@/lib/attachment-upload-state";
 import { builtInSvgAvatarFilenames } from "@/lib/built-in-svg-avatars";
@@ -14,26 +16,9 @@ import { LoadingBlock } from "@/components/app/utility";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { PostRulesAction } from "./PostRulesAction";
-
-const BG_COLOR_OPTIONS = [
-  { value: "white", label: "白", hex: "#FFFFFF" },
-  { value: "pink", label: "浅粉", hex: "#FFE4E1" },
-  { value: "blue", label: "浅蓝", hex: "#E0F0FF" },
-  { value: "green", label: "浅绿", hex: "#E0FFE0" },
-  { value: "yellow", label: "浅黄", hex: "#FFFDE0" },
-  { value: "orange", label: "浅橙", hex: "#FFE8D0" },
-  { value: "purple", label: "浅紫", hex: "#F0E0FF" },
-] as const;
-
-const TEXT_COLOR_OPTIONS = [
-  { value: "black", label: "黑", hex: "#1a1a1a" },
-  { value: "dark_red", label: "深红", hex: "#8B0000" },
-  { value: "dark_blue", label: "深蓝", hex: "#00008B" },
-  { value: "dark_green", label: "深绿", hex: "#006400" },
-  { value: "dark_pink", label: "深粉", hex: "#C71585" },
-  { value: "dark_purple", label: "深紫", hex: "#4B0082" },
-  { value: "dark_orange", label: "深橙", hex: "#CC5500" },
-] as const;
+import { CampaignCreateForm } from "./CampaignCreateForm";
+import { BroadcastCreateForm } from "@/features/broadcast/BroadcastCreateForm";
+import { GraduationCreateForm } from "@/features/graduation/GraduationCreateForm";
 
 export function PostPage({
   busy,
@@ -48,7 +33,15 @@ export function PostPage({
   publishImmediately,
   pendingLimitBlocked,
   pendingLimitMessage,
+  selectedTenant,
   pendingAttachments,
+  topicQuery,
+  topicSuggestions,
+  selectedPostTags,
+  onTopicQueryChange,
+  onTopicAdd,
+  onTopicClearAll,
+  onTopicRemove,
   onPostTextChange,
   onAnonymousChange,
   onAnonymousAvatarChange,
@@ -74,6 +67,13 @@ export function PostPage({
   pendingLimitMessage: string | null;
   selectedTenant: TenantSummary;
   pendingAttachments: PendingAttachment[];
+  topicQuery: string;
+  topicSuggestions: Array<{ id: string; name: string; color: string; postCount: number }>;
+  selectedPostTags: Array<{ name: string; color?: string }>;
+  onTopicQueryChange: (value: string) => void;
+  onTopicAdd: (name: string) => void;
+  onTopicClearAll: () => void;
+  onTopicRemove: (name: string) => void;
   onPostTextChange: (value: string) => void;
   onAnonymousChange: (value: boolean) => void;
   onAnonymousAvatarChange: (value: string) => void;
@@ -87,11 +87,40 @@ export function PostPage({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [attachmentToRemove, setAttachmentToRemove] = useState<PendingAttachment | null>(null);
-  const svgAvatars = builtInSvgAvatarFilenames;
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackText, setFeedbackText] = useState("");
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const preflight = useMemo(() => {
+    const text = postText.trim();
+    const normalized = text.toLowerCase();
+    const warnings: string[] = [];
+    if (/\\b[\\w.+-]+@[\\w.-]+\\.[a-z]{2,}\\b/i.test(text)) warnings.push("稿件可能包含邮箱地址");
+    if (/(?:1[3-9]\\d{9})|\\b\\d{3,4}[- ]?\\d{7,8}\\b/.test(text)) warnings.push("稿件可能包含电话号码");
+    if (/(?:qq|微信|vx|wechat)\\s*[:：]?\\s*[a-z0-9_-]{5,}/i.test(text)) warnings.push("稿件可能包含社交账号");
+    const missing: string[] = [];
+    if (/求助|寻找|失物|招领|活动|报名/.test(normalized) && !/(时间|日期|号|点)/.test(text)) missing.push("时间");
+    if (/求助|寻找|失物|招领|活动|报名/.test(normalized) && !/(地点|地址|校区|楼)/.test(text)) missing.push("地点");
+    return { warnings, missing };
+  }, [postText]);
+
+  const svgAvatars = metadata.availableAvatars.length > 0
+    ? metadata.availableAvatars
+    : (builtInSvgAvatarFilenames ?? []).map((filename) => ({ id: filename, svg: `/api/svg/${encodeURIComponent(filename)}`, label: filename.replace(/\.svg$/, "") }));
+  // 背景/文字色仅展示后端下发的预设列表；未配置时为空数组，投稿页不展示对应选项。
+  const bgColors = metadata.availableBgColors ?? [];
+  const textColors = metadata.availableTextColors ?? [];
   const rules = metadata.postRules.length > 0 ? metadata.postRules : defaultMetadata.postRules;
+  const [postMode, setPostMode] = useState<"post" | "campaign" | "broadcast" | "graduation">("post");
   const sortedAttachments = [...pendingAttachments].sort((left, right) => left.sortOrder - right.sortOrder);
   const hasConverting = pendingAttachments.some((p) => p.status === "converting");
   const hasUploading = pendingAttachments.some((p) => p.status === "uploading");
+  const topicQueryName = topicQuery.trim().replace(/^#+/, "");
+  const topicEntries: Array<{ key: string; name: string; color: string; postCount: number }> = [
+    ...(topicQueryName ? [{ key: topicQueryName, name: topicQueryName, color: "#F64E54", postCount: 0 }] : []),
+    ...topicSuggestions.filter((tag) => !topicQueryName || !topicQueryName.toLowerCase().includes(tag.name.toLowerCase())).map((tag) => ({ key: tag.id, name: tag.name, color: tag.color, postCount: tag.postCount })),
+  ];
+  const handleTopicAdd = (name: string) => onTopicAdd(name);
+  const handleTopicRemove = (id: string) => onTopicRemove(id);
 
   // 关闭匿名时清除已选头像
   useEffect(() => {
@@ -99,6 +128,16 @@ export function PostPage({
       onAnonymousAvatarChange("");
     }
   }, [anonymous]);
+
+  // 插件未开启时强制回投稿模式，避免胶囊隐藏后表单还留在广播/毕业视图。
+  useEffect(() => {
+    if (!metadata.enableBroadcast && postMode === "broadcast") {
+      setPostMode("post");
+    }
+    if (!metadata.enableGraduation && postMode === "graduation") {
+      setPostMode("post");
+    }
+  }, [metadata.enableBroadcast, metadata.enableGraduation, postMode]);
 
   function pasteImages(event: ClipboardEvent<HTMLTextAreaElement>) {
     if (!canAcceptAttachmentSelection(busy, event.clipboardData.items.length)) {
@@ -132,15 +171,115 @@ export function PostPage({
 
   const formDisabled = busy || pendingLimitBlocked;
 
+  async function submitFeedback() {
+    const content = feedbackText.trim();
+    if (!content) {
+      toast.error("请输入反馈内容");
+      return;
+    }
+    setFeedbackBusy(true);
+    try {
+      const result = await api<{ ok: boolean; id?: string; message?: string }>("/api/feedback", {
+        method: "POST",
+        body: JSON.stringify({ content }),
+      });
+      if (result.message) {
+        toast.warning(result.message);
+      } else {
+        toast.success("意见已提交，会尽快在审核群处理");
+      }
+      setFeedbackText("");
+      setFeedbackOpen(false);
+    } catch (caught) {
+      toast.error(caught instanceof Error ? caught.message : "提交失败，请稍后再试");
+    } finally {
+      setFeedbackBusy(false);
+    }
+  }
+
   return (
-    <div className="h-full overflow-y-auto px-4 py-4 pb-24 md:pb-6">
+    <div className="h-full overflow-y-auto overscroll-contain px-4 py-4 pb-24 md:pb-6">
       {loading ? <LoadingBlock title="正在加载校园墙配置..." /> : null}
+      {metadata.enableFeedback ? (
+        <div className="mb-3">
+          <button
+            type="button"
+            className="flex w-full items-center justify-between gap-2 rounded-md border border-sky-300 bg-sky-100 px-3 py-2.5 text-left text-sm text-slate-900 transition hover:border-sky-400 hover:bg-sky-200/70 dark:border-sky-500/60 dark:bg-sky-950/80 dark:text-sky-100 dark:hover:bg-sky-900"
+            onClick={() => setFeedbackOpen(true)}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <LightbulbIcon className="size-4 shrink-0 text-sky-700 dark:text-sky-300" strokeWidth={2.3} />
+              <span className="min-w-0 truncate font-bold tracking-wide">意见反馈</span>
+            </span>
+            <span className="shrink-0 rounded-full bg-white/80 px-2 py-0.5 text-xs font-semibold text-sky-800 dark:bg-sky-900 dark:text-sky-200">
+              提建议
+            </span>
+          </button>
+        </div>
+      ) : null}
       {metadata.banner ? (
         <div className="mb-3 flex min-h-9 items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm leading-6 text-amber-900">
           <MegaphoneIcon className="mt-0.5 size-4 shrink-0" strokeWidth={2.3} />
           <p className="min-w-0 whitespace-pre-wrap break-words">{metadata.banner}</p>
         </div>
       ) : null}
+      {metadata.enableCampaigns || metadata.enableBroadcast || metadata.enableGraduation ? (
+        <div className="mb-3 flex flex-wrap items-center gap-1 rounded-full border border-slate-200 bg-white p-1 text-sm">
+          <button
+            className={`rounded-full px-3 py-1.5 ${postMode === "post" ? "bg-slate-900 text-white" : "text-slate-600"}`}
+            onClick={() => setPostMode("post")}
+          >
+            投稿
+          </button>
+          {metadata.enableCampaigns ? (
+            <button
+              className={`rounded-full px-3 py-1.5 ${postMode === "campaign" ? "bg-slate-900 text-white" : "text-slate-600"}`}
+              onClick={() => setPostMode("campaign")}
+            >
+              发起竞选
+            </button>
+          ) : null}
+          {metadata.enableBroadcast ? (
+            <button
+              className={`rounded-full px-3 py-1.5 ${postMode === "broadcast" ? "bg-slate-900 text-white" : "text-slate-600"}`}
+              onClick={() => setPostMode("broadcast")}
+            >
+              广播通知
+            </button>
+          ) : null}
+          {metadata.enableGraduation ? (
+            <button
+              className={`rounded-full px-3 py-1.5 ${postMode === "graduation" ? "bg-slate-900 text-white" : "text-slate-600"}`}
+              onClick={() => setPostMode("graduation")}
+            >
+              毕业去向
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {metadata.enableBroadcast && postMode === "broadcast" ? (
+        <BroadcastCreateForm
+          tenantId={selectedTenant.id}
+          metadata={metadata}
+          onSuccess={() => setPostMode("post")}
+        />
+      ) : metadata.enableGraduation && postMode === "graduation" ? (
+        <GraduationCreateForm
+          tenantId={selectedTenant.id}
+          onSuccess={() => setPostMode("post")}
+        />
+      ) : metadata.enableCampaigns && postMode === "campaign" ? (
+        <CampaignCreateForm
+          metadata={metadata}
+          onSuccess={() => {
+            window.history.pushState(null, "", "/services/campaigns?filter=pending");
+            window.dispatchEvent(new PopStateEvent("popstate"));
+            setPostMode("post");
+          }}
+          onCancel={() => setPostMode("post")}
+        />
+      ) : (
+        <>
 
       {pendingLimitBlocked ? (
         <section className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-3">
@@ -158,8 +297,85 @@ export function PostPage({
             <h2 className="text-base font-semibold text-slate-950">写一条投稿</h2>
             <p className="mt-1 text-sm leading-5 text-slate-500">审核通过后会发布到校园墙，匿名开关只影响对外展示。</p>
           </div>
-          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">{postText.length}/1000</span>
+          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
+            {postText.length}/1000
+            {postText.trim().length > 0 ? <span className="ml-1.5 font-normal text-slate-400">已自动保存草稿</span> : null}
+          </span>
         </div>
+        {metadata.enableHeatBoard && (
+          <div className="mb-3 space-y-2">
+            <div className="relative flex min-h-9 w-full flex-wrap items-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-2 focus-within:border-slate-400">
+              {selectedPostTags.map((tag) => (
+                <span key={tag.name} className="inline-flex max-w-full items-center gap-1 rounded-full bg-rose-50 px-2 py-1 text-xs font-semibold text-rose-700">
+                  <span className="truncate">#{tag.name}</span>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-full p-0.5 text-rose-500/80 hover:bg-rose-100 hover:text-rose-700"
+                    onClick={() => handleTopicRemove(tag.name)}
+                    aria-label={`移除话题 ${tag.name}`}
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </span>
+              ))}
+              <input
+                disabled={formDisabled}
+                value={topicQuery}
+                placeholder="输入话题，回车添加"
+                className="h-8 min-w-40 flex-1 bg-transparent px-1 text-sm outline-none"
+                onChange={(event) => onTopicQueryChange(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && topicQueryName) {
+                    event.preventDefault();
+                    handleTopicAdd(topicQueryName);
+                    onTopicQueryChange("");
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-600 disabled:opacity-50"
+                disabled={formDisabled || !topicQueryName}
+                onClick={() => {
+                  handleTopicAdd(topicQueryName);
+                  onTopicQueryChange("");
+                }}
+              >
+                添加
+              </button>
+              {selectedPostTags.length > 0 && (
+                <button
+                  type="button"
+                  className="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-600"
+                  onClick={onTopicClearAll}
+                >
+                  清空
+                </button>
+              )}
+            </div>
+            {topicQueryName ? (
+              <div className="max-h-36 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
+                {topicEntries.map((tag) => (
+                  <button
+                    key={tag.key}
+                    type="button"
+                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-sm text-slate-600 hover:bg-slate-50"
+                    onClick={() => {
+                      handleTopicAdd(tag.name);
+                      onTopicQueryChange("");
+                    }}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: tag.color }} />
+                      <span className="truncate">#{tag.name}</span>
+                    </span>
+                    <span className="text-xs text-slate-400">{tag.postCount} 篇</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        )}
         <Textarea
           value={postText}
           maxLength={1000}
@@ -169,6 +385,11 @@ export function PostPage({
           onChange={(event) => onPostTextChange(event.target.value)}
           onPaste={pasteImages}
         />
+        {postMode === "post" && postText.trim() ? <div className="mt-2 grid gap-1 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" role="status" aria-live="polite">
+          {preflight.warnings.map((warning) => <p key={warning}>隐私提醒：{warning}，请确认是否应公开。</p>)}
+          {preflight.missing.length ? <p>信息提醒：这类稿件可补充{preflight.missing.join("、")}，让审核和读者更容易理解。仅作提示，不会阻止投稿。</p> : null}
+          {!preflight.warnings.length && !preflight.missing.length ? <p>投稿前检查已完成；请确认稿件中不含不希望公开的个人信息。</p> : null}
+        </div> : null}
 
         <div className="mt-3 flex flex-wrap gap-2">
           {sortedAttachments.map((item) => (
@@ -242,7 +463,9 @@ export function PostPage({
             <div className="flex items-center justify-between gap-3">
               <span>
                 <span className="block font-semibold">单发</span>
-                <span className="block text-xs font-normal opacity-80">开启后审核通过立即单独发布，不进入批量等待。</span>
+                <span className="block text-xs font-normal opacity-80">
+                  {metadata.operateMode === "manual" ? "标记为单发，审核通过后由管理员手动发布。" : "开启后审核通过立即单独发布，不进入批量等待。"}
+                </span>
               </span>
               <Switch
                 checked={publishImmediately}
@@ -271,14 +494,15 @@ export function PostPage({
               <ChevronDownIcon className="size-4 text-slate-400 transition-transform ui-open:rotate-180" />
             </summary>
             <div className="grid gap-2 border-t border-slate-200 p-3">
-              {metadata.enableColorSelection ? (
+              {(metadata.enableColorSelection && (bgColors.length > 0 || textColors.length > 0)) ? (
                 <>
+                  {bgColors.length > 0 ? (
                   <div className="rounded-md border px-3 py-2 text-sm product-accent-blue">
                     <div className="mb-2">
                       <span className="block font-semibold">背景颜色</span>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      {BG_COLOR_OPTIONS.map((opt) => (
+                      {bgColors.map((opt) => (
                         <button
                           key={opt.value}
                           type="button"
@@ -296,13 +520,15 @@ export function PostPage({
                       ))}
                     </div>
                   </div>
+                  ) : null}
 
+                  {textColors.length > 0 ? (
                   <div className="rounded-md border px-3 py-2 text-sm product-accent-blue">
                     <div className="mb-2">
                       <span className="block font-semibold">文字颜色</span>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      {TEXT_COLOR_OPTIONS.map((opt) => (
+                      {textColors.map((opt) => (
                         <button
                           key={opt.value}
                           type="button"
@@ -320,6 +546,7 @@ export function PostPage({
                       ))}
                     </div>
                   </div>
+                  ) : null}
                 </>
               ) : null}
 
@@ -330,22 +557,22 @@ export function PostPage({
                     <span className="block text-xs font-normal opacity-80">选择匿名展示时使用的头像。</span>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {svgAvatars.map((filename) => (
+                    {svgAvatars.map((entry) => (
                       <button
-                        key={filename}
+                        key={entry.id}
                         type="button"
                         className={`relative h-12 w-12 overflow-hidden rounded-full border-2 transition-all ${
-                          anonymousAvatar === filename
+                          anonymousAvatar === entry.id
                             ? "border-green-500 ring-2 ring-green-200"
                             : "border-slate-200 hover:border-slate-300"
                         }`}
                         disabled={formDisabled}
-                        onClick={() => onAnonymousAvatarChange(anonymousAvatar === filename ? "" : filename)}
-                        title={filename.replace(".svg", "")}
+                        onClick={() => onAnonymousAvatarChange(anonymousAvatar === entry.id ? "" : entry.id)}
+                        title={entry.label}
                       >
                         <img
-                          src={`/api/svg/${encodeURIComponent(filename)}`}
-                          alt={filename}
+                          src={entry.svg}
+                          alt={entry.label}
                           className="h-full w-full object-cover"
                           loading="lazy"
                         />
@@ -361,7 +588,7 @@ export function PostPage({
                     <span className="block font-semibold">字体</span>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {FONT_OPTIONS.map((opt) => (
+                    {FONT_OPTIONS.filter((opt) => metadata.availableFonts.includes(opt.value)).map((opt) => (
                       <button
                         key={opt.value}
                         type="button"
@@ -379,6 +606,9 @@ export function PostPage({
                         </span>
                       </button>
                     ))}
+                    {metadata.availableFonts.length === 0 ? (
+                      <span className="text-xs text-slate-500">管理员尚未启用任何字体</span>
+                    ) : null}
                   </div>
                 </div>
               ) : null}
@@ -411,7 +641,9 @@ export function PostPage({
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="font-semibold text-slate-900">稿件状态</p>
-            <p className="mt-1 text-sm text-slate-500">审核通过后会自动发布到校园墙。</p>
+            <p className="mt-1 text-sm text-slate-500">
+              {metadata.operateMode === "manual" ? "审核通过后由管理员手动发布到校园墙。" : "审核通过后会自动发布到校园墙。"}
+            </p>
             <p className="mt-1 text-xs text-slate-500">
               {metadata.pendingPostLimit > 0 ? `每人最多同时保留 ${metadata.pendingPostLimit} 条待审核稿件。` : "当前不限制待审核稿件数量。"}
             </p>
@@ -447,7 +679,42 @@ export function PostPage({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
+      </>
+      )}
+      {metadata.enableFeedback ? (
+        <Dialog open={feedbackOpen} onOpenChange={(open) => {
+          if (!feedbackBusy) {
+            setFeedbackOpen(open);
+          }
+        }}>
+          <DialogContent className="w-[min(420px,calc(100vw-32px))]">
+            <DialogHeader>
+              <DialogTitle>意见反馈</DialogTitle>
+              <DialogDescription>对校园墙的建议或问题会发送到审核群，与稿件投稿分开处理。</DialogDescription>
+            </DialogHeader>
+            <div className="px-5">
+              <Textarea
+                value={feedbackText}
+                maxLength={500}
+                placeholder="例如：希望增加匿名投稿入口 / 某个功能不好用…"
+                className="min-h-28 resize-none"
+                disabled={feedbackBusy}
+                onChange={(event) => setFeedbackText(event.target.value)}
+              />
+              <p className="mt-1 text-right text-xs text-slate-400">{feedbackText.length}/500</p>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" disabled={feedbackBusy} onClick={() => setFeedbackOpen(false)}>
+                取消
+              </Button>
+              <Button disabled={feedbackBusy || feedbackText.trim().length === 0} onClick={() => void submitFeedback()}>
+                {feedbackBusy ? <LoaderIcon className="animate-spin" data-icon="inline-start" /> : null}
+                提交意见
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
     </div>
   );
 }

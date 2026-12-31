@@ -21,7 +21,7 @@ export class BanTargetNotMemberError extends Error {
 
 export class BanTargetAdminError extends Error {
   constructor() {
-    super("不能封禁管理员");
+    super("不能封禁管理员或运营管理");
     this.name = "BanTargetAdminError";
   }
 }
@@ -109,13 +109,14 @@ export async function upsertBanRecord({
         },
         select: {
           role: true,
+          user: { select: { systemRole: true } },
         },
       });
 
       if (!membership) {
         throw new BanTargetNotMemberError();
       }
-      if (membership.role === "admin") {
+      if (membership.role === "admin" || membership.user?.systemRole === "operations_admin" || membership.user?.systemRole === "system_operator") {
         throw new BanTargetAdminError();
       }
 

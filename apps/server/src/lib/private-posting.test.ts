@@ -1,5 +1,26 @@
 import { describe, expect, test } from "bun:test";
-import { countOneBotPostableImages, extractOneBotImageSegments, extractOneBotPlainText, isPrivatePostCancelText, isPrivatePostEditText, isPrivatePostFinishText, isPrivatePostUndoText, parsePrivatePostConfirmText, parsePrivatePostManagementCommand, parsePrivatePostModeText, parsePrivatePostPublishModeText, parsePrivatePostStartModeText, parsePrivatePostStartText, resolvePrivatePostSubmissionText, shouldAutoRegisterPrivateMessage } from "./private-posting";
+import {
+  DEFAULT_PRIVATE_POST_KEYWORDS,
+  countOneBotPostableImages,
+  extractOneBotImageSegments,
+  extractOneBotPlainText,
+  findPrivatePostKeywordMatch,
+  isPrivatePostCancelText,
+  isPrivatePostEditText,
+  isPrivatePostFinishText,
+  isPrivatePostUndoText,
+  matchPrivatePostKeywords,
+  normalizePrivatePostKeywords,
+  parsePostRecallOrCancelCommand,
+  parsePrivatePostConfirmText,
+  parsePrivatePostManagementCommand,
+  parsePrivatePostModeText,
+  parsePrivatePostPublishModeText,
+  parsePrivatePostStartModeText,
+  parsePrivatePostStartText,
+  resolvePrivatePostSubmissionText,
+  shouldAutoRegisterPrivateMessage,
+} from "./private-posting";
 
 describe("private posting command parsing", () => {
   test("parses English hash start command", () => {
@@ -184,5 +205,101 @@ describe("onebot message helpers", () => {
     expect(countOneBotPostableImages([
       { type: "image", data: { file: "sticker.gif", sub_type: "1" } },
     ])).toBe(0);
+  });
+});
+
+describe("parsePostRecallOrCancelCommand (issue 162)", () => {
+  test("parses cancel by display id", () => {
+    expect(parsePostRecallOrCancelCommand("#取消 123")).toEqual({ action: "cancel", displayId: 123, reason: "" });
+    expect(parsePostRecallOrCancelCommand("#取消 #123")).toEqual({ action: "cancel", displayId: 123, reason: "" });
+    expect(parsePostRecallOrCancelCommand("#取消投稿 45")).toEqual({ action: "cancel", displayId: 45, reason: "" });
+  });
+
+  test("parses recall with optional reason", () => {
+    expect(parsePostRecallOrCancelCommand("#撤回 9")).toEqual({ action: "recall", displayId: 9, reason: "" });
+    expect(parsePostRecallOrCancelCommand("#撤回 内容有误 10")).toEqual({ action: "recall", displayId: 10, reason: "内容有误" });
+    expect(parsePostRecallOrCancelCommand("#撤回 发错了 202")).toEqual({ action: "recall", displayId: 202, reason: "发错了" });
+    expect(parsePostRecallOrCancelCommand("#撤销 7")).toEqual({ action: "recall", displayId: 7, reason: "" });
+  });
+
+  test("rejects draft-only commands without display id", () => {
+    expect(parsePostRecallOrCancelCommand("#取消")).toBeNull();
+    expect(parsePostRecallOrCancelCommand("#撤回")).toBeNull();
+    expect(parsePostRecallOrCancelCommand("#撤回上一条")).toBeNull();
+    expect(parsePostRecallOrCancelCommand("#结束")).toBeNull();
+  });
+
+  test("rejects when trailing token is not a numeric id", () => {
+    expect(parsePostRecallOrCancelCommand("#撤回 有误")).toBeNull();
+  });
+});
+
+describe("bare private post keywords", () => {
+  test("defaults let users start without a # prefix", () => {
+    expect(matchPrivatePostKeywords("投稿 今天食堂")).toEqual([{ name: "start", body: "今天食堂" }]);
+    expect(matchPrivatePostKeywords("表白 隔壁班的猫")).toEqual([{ name: "start", body: "隔壁班的猫" }]);
+    expect(matchPrivatePostKeywords("墙墙投稿")).toEqual([{ name: "start", body: "" }]);
+    expect(matchPrivatePostKeywords("＃投稿 带井号也认")).toEqual([{ name: "start", body: "带井号也认" }]);
+  });
+
+  test("longest keyword wins so 墙墙投稿 is not read as 墙 + 投稿", () => {
+    expect(matchPrivatePostKeywords("墙墙投稿 你好")).toEqual([{ name: "start", body: "你好" }]);
+  });
+
+  test("ordinary sentences are not commands", () => {
+    expect(matchPrivatePostKeywords("投稿箱在哪")).toEqual([]);
+    expect(matchPrivatePostKeywords("墙裂推荐这家店")).toEqual([]);
+    expect(matchPrivatePostKeywords("今天天气不错")).toEqual([]);
+    expect(matchPrivatePostKeywords("确认一下")).toEqual([]);
+  });
+
+  test("control keywords ignore trailing punctuation", () => {
+    expect(matchPrivatePostKeywords("算了。")).toEqual([{ name: "cancel" }]);
+    expect(matchPrivatePostKeywords("结束！")).toEqual([{ name: "finish" }]);
+    expect(matchPrivatePostKeywords("确认。")).toEqual([{ name: "confirm" }]);
+    expect(matchPrivatePostKeywords("匿名")).toEqual([{ name: "anonymous" }]);
+    expect(matchPrivatePostKeywords("不匿名")).toEqual([{ name: "realname" }]);
+  });
+
+  test("admin overrides replace defaults and empty lists disable a group", () => {
+    const custom = normalizePrivatePostKeywords({ start: ["投个稿", "墙墙来稿"], cancel: [] });
+
+    expect(custom.start).toEqual(["投个稿", "墙墙来稿"]);
+    expect(custom.cancel).toEqual([]);
+    expect(custom.finish).toEqual(DEFAULT_PRIVATE_POST_KEYWORDS.finish);
+    expect(matchPrivatePostKeywords("投个稿 你好", custom)).toEqual([{ name: "start", body: "你好" }]);
+    expect(matchPrivatePostKeywords("投稿 你好", custom)).toEqual([]);
+    expect(matchPrivatePostKeywords("算了", custom)).toEqual([]);
+  });
+
+  test("normalizes hashes and duplicates", () => {
+    const normalized = normalizePrivatePostKeywords({ start: ["#投稿", "投#稿", "投稿"], confirm: ["#发吧"] });
+
+    expect(normalized.start).toEqual(["投稿", "投#稿"]);
+    expect(normalized.confirm).toEqual(["发吧"]);
+  });
+
+  test("findPrivatePostKeywordMatch picks by name", () => {
+    const matches = matchPrivatePostKeywords("结束");
+
+    expect(findPrivatePostKeywordMatch(matches, "finish")?.name).toBe("finish");
+    expect(findPrivatePostKeywordMatch(matches, "confirm")).toBeUndefined();
+  });
+});
+
+describe("extractOneBotPlainText snowluma compatibility (issue 164)", () => {
+  test("reads text from data.content as well as data.text", () => {
+    expect(extractOneBotPlainText([{ type: "text", data: { content: "你好" } }])).toBe("你好");
+    expect(extractOneBotPlainText([{ type: "text", data: { text: "你好" } }])).toBe("你好");
+  });
+
+  test("accepts bare string segments and single text object", () => {
+    expect(extractOneBotPlainText(["你好", "世界"])).toContain("你好");
+    expect(extractOneBotPlainText({ type: "text", data: { text: "hi" } })).toBe("hi");
+  });
+
+  test("falls back to raw_message when no text segment", () => {
+    expect(extractOneBotPlainText([{ type: "image", data: { file: "x" } }], "[CQ:image,file=x]")).toBe("");
+    expect(extractOneBotPlainText(undefined, "raw")).toBe("raw");
   });
 });

@@ -1,19 +1,40 @@
 import { isDefaultFont } from "@campux/domain";
 import type { PostItem } from "../types/app";
 
+/** 携带服务端错误码的请求异常：调用方据此判断业务分支，而不是匹配提示文案。 */
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    if (code) {
+      this.code = code;
+    }
+  }
+}
+
 export async function api<T>(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers);
-  if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
+  // Action endpoints still need valid JSON when proxies forward an empty POST.
+  const body = options.body == null
+    && options.method?.toUpperCase() === "POST"
+    && (!headers.has("Content-Type") || headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() === "application/json")
+    ? "{}"
+    : options.body;
+  if (body && !(body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   const response = await fetch(path, {
     ...options,
+    ...(body !== undefined ? { body } : {}),
     credentials: "include",
     headers,
   });
-  const data = (await response.json().catch(() => ({}))) as T & { message?: string };
+  const data = (await response.json().catch(() => ({}))) as T & { message?: string; code?: string };
   if (!response.ok) {
-    throw new Error(data.message || `请求失败：${response.status}`);
+    throw new ApiError(data.message || `请求失败：${response.status}`, response.status, data.code);
   }
   return data as T;
 }
@@ -60,6 +81,7 @@ export function createPostWithAttachments(
   font?: string,
   anonymousAvatar?: string,
   publishImmediately?: boolean,
+  pendingTagNames?: string[],
 ): Promise<CreatePostResponse> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -142,6 +164,9 @@ export function createPostWithAttachments(
     }
     if (remoteGifClaims && remoteGifClaims.length > 0) {
       formData.append("remoteGifClaims", JSON.stringify(remoteGifClaims));
+    }
+    if (pendingTagNames && pendingTagNames.length > 0) {
+      formData.append("pendingTagNames", pendingTagNames.join(","));
     }
     xhr.send(formData);
   });

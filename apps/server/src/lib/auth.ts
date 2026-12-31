@@ -131,7 +131,8 @@ export async function getSessionContext(request: FastifyRequest) {
 
   if (!session || session.expiresAt.getTime() <= Date.now()) {
     if (session) {
-      await prisma.accountSession.delete({ where: { id: session.id } });
+      // deleteMany 而非 delete：并发请求可能同时清理同一过期会话，删不到行不该报错。
+      await prisma.accountSession.deleteMany({ where: { id: session.id } });
     }
     return null;
   }
@@ -276,8 +277,9 @@ export async function requireTenantContext(request: FastifyRequest, reply: Fasti
 
 const roleRank: Record<TenantRole, number> = {
   submitter: 1,
-  reviewer: 2,
-  admin: 3,
+  broadcaster: 2,
+  reviewer: 3,
+  admin: 4,
 };
 
 export function hasTenantRole(actualRole: TenantRole, requiredRole: TenantRole) {

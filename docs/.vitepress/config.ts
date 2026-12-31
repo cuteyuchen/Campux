@@ -91,6 +91,8 @@ export default defineConfig({
         items: [
           { text: "运营工作台", link: "/operator/overview" },
           { text: "审核与发布", link: "/operator/review-and-publish" },
+          { text: "无 Bot 模式运营", link: "/operator/no-bot-mode" },
+          { text: "无 Bot 模式全流程", link: "/operator/no-bot-full-guide" },
           { text: "机器人管理", link: "/operator/bots" },
           { text: "发布目标与 QZone", link: "/operator/publishing" },
           { text: "成员、封禁与配置", link: "/operator/members-and-settings" },
@@ -102,10 +104,14 @@ export default defineConfig({
         items: [
           { text: "配置项", link: "/reference/configuration" },
           { text: "OneBot 接入", link: "/reference/onebot" },
+          { text: "指令手册", link: "/reference/commands" },
           { text: "OAuth2 接入", link: "/reference/oauth" },
           { text: "系统架构", link: "/reference/architecture" },
           { text: "发布状态", link: "/reference/publish-states" },
+          { text: "待发布队列接口", link: "/reference/pending-publish" },
+          { text: "登录与密码接口", link: "/reference/auth-and-password" },
           { text: "插件系统", link: "/reference/plugins/overview" },
+          { text: "预设插件", link: "/reference/plugins/preset-plugins" },
         ],
       },
       {

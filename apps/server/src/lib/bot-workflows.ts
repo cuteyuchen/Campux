@@ -1,18 +1,25 @@
 import { randomBytes } from "node:crypto";
-import { hashPassword, isPrismaKnownRequestError, type Prisma, type TenantRole } from "@campux/db";
+import { hashPassword, isPrismaKnownRequestError, type TenantRole } from "@campux/db";
 import { hasTenantRole } from "./auth";
 import { writeAuditLog } from "./audit";
 import { prisma } from "./prisma";
 import { decryptJson, encryptJson } from "./secret-json";
 import { enqueuePublishFanout } from "../runtime/publishing";
 import { addApprovedPostToBatch } from "../runtime/publish-batching";
-import { readTenantPublishMode } from "./tenant-metadata";
+import { readTenantOperateMode, readTenantPublishMode, resolvePasswordResetChannel } from "./tenant-metadata";
+import { readTenantPluginConfig } from "./tenant-plugin-config";
 import { tenantRuntimeRelationFilter } from "./tenant-runtime";
-import { lockActiveTenantRuntime, runWithActiveTenantLease } from "./tenant-runtime-lease";
+import { runWithActiveTenantLease } from "./tenant-runtime-lease";
+import { resolveActiveAccount } from "./user-merge";
 import type { RuntimeQueue } from "../runtime/queue";
 import { publishToQZone, QZonePublishError } from "@campux/integrations";
+import { prisma as dbPrisma } from "../lib/prisma";
 
 export const qzoneCookieDomain = "user.qzone.qq.com";
+
+export function isQqForumPlatform(platform: string) {
+  return platform === "personal_qq" || platform === "official_qq";
+}
 
 export type BotWorkflowResultUser = {
   id: string;
@@ -41,11 +48,73 @@ export async function registerUserViaBot({
   role?: TenantRole;
   resetExistingPassword?: boolean;
 }) {
+  // findEnabledBot already requires an active tenant; the exclusive lease is
+  // only needed when this call mutates durable state.
   const bot = await findEnabledBot(botQqUin);
-  const registration = await prisma.$transaction(async (tx) => {
-    if (!await lockActiveTenantRuntime(tx, bot.tenantId)) {
+  const previewUser = await prisma.user.findUnique({
+    where: {
+      qqUin: BigInt(userQqUin),
+    },
+    include: {
+      memberships: true,
+    },
+  });
+  const previewMembership = previewUser?.memberships.find((membership) => membership.tenantId === bot.tenantId);
+  const previewMembershipRole = previewMembership && hasTenantRole(previewMembership.role, role) ? previewMembership.role : role;
+  const previewNeedsPassword = !previewUser || resetExistingPassword;
+  const previewNeedsDisplayName = Boolean(previewUser && !previewUser.displayName && displayName);
+
+  // Common private-message path: already registered with membership and no
+  // pending account changes. Decide inside the lease so concurrent
+  // pause/archive or membership removal cannot return stale access data.
+  if (
+    previewUser
+    && previewMembership
+    && !previewNeedsPassword
+    && !previewNeedsDisplayName
+    && previewMembershipRole === previewMembership.role
+  ) {
+    const noOpLease = await runWithActiveTenantLease(prisma, bot.tenantId, async (tx) => {
+      const freshUser = await tx.user.findUnique({
+        where: { qqUin: BigInt(userQqUin) },
+        include: { memberships: true },
+      });
+      const freshMembership = freshUser?.memberships.find((membership) => membership.tenantId === bot.tenantId);
+      if (!freshUser || !freshMembership) {
+        return null;
+      }
+      const freshNeedsPassword = resetExistingPassword;
+      const freshNeedsDisplayName = Boolean(!freshUser.displayName && displayName);
+      const freshRole = hasTenantRole(freshMembership.role, role) ? freshMembership.role : role;
+      if (freshNeedsPassword || freshNeedsDisplayName || freshRole !== freshMembership.role) {
+        return null;
+      }
+      return {
+        user: serializeUser(freshUser),
+        membership: freshMembership,
+      };
+    });
+    if (!noOpLease.active) {
       throw new BotWorkflowError("校园墙已暂停或归档", 409);
     }
+    if (noOpLease.value) {
+      return {
+        bot,
+        user: noOpLease.value.user,
+        membership: noOpLease.value.membership,
+        password: null,
+        alreadyHadAccount: true,
+        alreadyHadTenantAccess: true,
+      };
+    }
+    // Fresh read still needs mutations — fall through to the write path.
+  }
+
+  // Argon2 is intentionally expensive; keep it outside the transaction so the
+  // interactive timeout covers DB work only.
+  const passwordHash = previewNeedsPassword ? await hashPassword(password) : null;
+
+  const registration = await runWithActiveTenantLease(prisma, bot.tenantId, async (tx) => {
     const existingUser = await tx.user.findUnique({
       where: {
         qqUin: BigInt(userQqUin),
@@ -72,20 +141,16 @@ export async function registerUserViaBot({
         password: null,
         alreadyHadAccount: true,
         alreadyHadTenantAccess: true,
-        didMutate: false,
-        membershipRole,
       };
     }
 
-    const passwordHash = shouldSetPassword ? await hashPassword(password) : null;
     const user = existingUser
       ? await tx.user.update({
           where: {
             id: existingUser.id,
           },
           data: {
-            ...(passwordHash ? { passwordHash } : {}),
-            ...(passwordHash ? { passwordChangeRequired: true } : {}),
+            ...(shouldSetPassword && passwordHash ? { passwordHash, passwordChangeRequired: true } : {}),
             ...(!existingUser.displayName && displayName ? { displayName } : {}),
           },
         })
@@ -133,32 +198,32 @@ export async function registerUserViaBot({
       password: shouldSetPassword ? password : null,
       alreadyHadAccount: Boolean(existingUser),
       alreadyHadTenantAccess: Boolean(existingMembership),
-      didMutate: true,
-      membershipRole,
     };
   });
 
-  if (!registration.didMutate) {
-    return {
-      bot,
-      user: registration.user,
-      membership: registration.membership,
-      password: registration.password,
-      alreadyHadAccount: registration.alreadyHadAccount,
-      alreadyHadTenantAccess: registration.alreadyHadTenantAccess,
-    };
+  if (!registration.active) {
+    throw new BotWorkflowError("校园墙已暂停或归档", 409);
   }
 
   return {
     bot,
-    user: registration.user,
-    membership: registration.membership,
-    password: registration.password,
-    alreadyHadAccount: registration.alreadyHadAccount,
-    alreadyHadTenantAccess: registration.alreadyHadTenantAccess,
+    user: registration.value.user,
+    membership: registration.value.membership,
+    password: registration.value.password,
+    alreadyHadAccount: registration.value.alreadyHadAccount,
+    alreadyHadTenantAccess: registration.value.alreadyHadTenantAccess,
   };
 }
 
+/**
+ * Bot 私聊 `#重置密码`。
+ *
+ * 只在**墙号机器人模式**（operate_mode=bot）下可用：无 Bot 模式没有墙号可私聊，
+ * 用户应到网页用邮箱验证码重置，这里给出明确指引而不是静默失败。
+ *
+ * 合并账号始终重置到主账号：私聊用的是用户自己的 QQ 号，若该号已被并入别的账号，
+ * 重置主账号密码才能让用户真正登进去。
+ */
 export async function resetPasswordViaBot({
   botQqUin,
   userQqUin,
@@ -169,7 +234,16 @@ export async function resetPasswordViaBot({
   password?: string;
 }) {
   const bot = await findEnabledBot(botQqUin);
-  const user = await prisma.user.findUnique({
+
+  // 无 Bot 模式：私聊重置不生效，引导到网页邮箱重置。
+  if (resolvePasswordResetChannel(await readTenantOperateMode(prisma, bot.tenantId)) === "web-email") {
+    throw new BotWorkflowError(
+      "本墙当前为无 Bot 模式，请在网页登录页点「忘记密码」，用邮箱验证码重置。",
+      409,
+    );
+  }
+
+  const found = await prisma.user.findUnique({
     where: {
       qqUin: BigInt(userQqUin),
     },
@@ -178,16 +252,29 @@ export async function resetPasswordViaBot({
     },
   });
 
-  const membership = user?.memberships.find((item) => item.tenantId === bot.tenantId);
-  if (!user || !membership) {
+  if (!found) {
+    throw new BotWorkflowError("账号还没有注册这个校园墙，请先发送“注册账号”，或直接发送“投稿”自动注册", 404);
+  }
+
+  // 被合并过的旧号：先解析到主账号，再校验它在「当前墙」的成员身份。
+  // 顺序不能反——合并会把旧号的 membership 迁到主账号，先校验旧号必然 404。
+  const resolved = await resolveActiveAccount(prisma, found);
+  const user = resolved.redirectedFrom === null
+    ? found
+    : await prisma.user.findUnique({
+        where: { id: resolved.userId },
+        include: { memberships: true },
+      });
+  if (!user) {
+    throw new BotWorkflowError("账号还没有注册这个校园墙，请先发送“注册账号”，或直接发送“投稿”自动注册", 404);
+  }
+  const membership = user.memberships.find((item) => item.tenantId === bot.tenantId);
+  if (!membership) {
     throw new BotWorkflowError("账号还没有注册这个校园墙，请先发送“注册账号”，或直接发送“投稿”自动注册", 404);
   }
 
   const passwordHash = await hashPassword(password);
-  await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-    if (!await lockActiveTenantRuntime(tx, bot.tenantId)) {
-      throw new BotWorkflowError("校园墙已暂停或归档", 409);
-    }
+  const reset = await runWithActiveTenantLease(prisma, bot.tenantId, async (tx) => {
     await tx.user.update({
       where: {
         id: user.id,
@@ -197,6 +284,8 @@ export async function resetPasswordViaBot({
         passwordChangeRequired: true,
       },
     });
+    // 重置后清掉其他会话，避免旧登录态继续可用。
+    await tx.accountSession.deleteMany({ where: { userId: user.id } });
     await tx.botAccount.update({ where: { id: bot.id }, data: { lastSeenAt: new Date() } });
     await writeAuditLog({
       tenantId: bot.tenantId,
@@ -204,9 +293,16 @@ export async function resetPasswordViaBot({
       action: "bot.password.reset",
       targetType: "user",
       targetId: user.id,
-      detail: { botQqUin, userQqUin },
+      detail: {
+        botQqUin,
+        userQqUin,
+        ...(resolved.redirectedFrom ? { mergedFromUserId: resolved.redirectedFrom } : {}),
+      },
     }, tx);
   });
+  if (!reset.active) {
+    throw new BotWorkflowError("校园墙已暂停或归档", 409);
+  }
   return {
     bot,
     user: serializeUser(user),
@@ -296,10 +392,13 @@ export async function reviewPostViaBot({
 
   if (action === "approve") {
     const publishMode = await readTenantPublishMode(prisma, bot.tenantId);
-    if (publishMode.mode === "accumulate" && !reviewed.publishImmediately) {
-      await addApprovedPostToBatch(queue, bot.tenantId, post.id, operator.id);
-    } else {
-      await enqueuePublishFanout(queue, bot.tenantId, post.id, operator.id);
+    // 切到无 Bot 模式后群命令也只把稿件推进到「已通过」，由管理员在待发布页手动确认。
+    if ((await readTenantOperateMode(prisma, bot.tenantId)) !== "manual") {
+      if (publishMode.mode === "accumulate" && !reviewed.publishImmediately) {
+        await addApprovedPostToBatch(queue, bot.tenantId, post.id, operator.id);
+      } else {
+        await enqueuePublishFanout(queue, bot.tenantId, post.id, operator.id);
+      }
     }
   }
 
@@ -344,6 +443,7 @@ export async function approveAllPendingPostsViaBot({
   }
 
   const publishMode = await readTenantPublishMode(prisma, bot.tenantId);
+  const operateMode = await readTenantOperateMode(prisma, bot.tenantId);
   const approval = await runWithActiveTenantLease(prisma, bot.tenantId, async (transaction) => {
     const approvedPostIds: string[] = [];
 
@@ -394,6 +494,9 @@ export async function approveAllPendingPostsViaBot({
   const approvedPostIds = approval.value;
 
   for (const postId of approvedPostIds) {
+    if (operateMode === "manual") {
+      break;
+    }
     const post = pending.find((item) => item.id === postId);
     if (publishMode.mode === "accumulate" && !post?.publishImmediately) {
       await addApprovedPostToBatch(queue, bot.tenantId, postId, operator.id);
@@ -606,7 +709,9 @@ export async function publishTextDirectViaBot({
     orderBy: { refreshedAt: "desc" },
   });
 
-  if (!session || session.healthStatus !== "available") {
+  // 只有明确判定登录态失效才阻止直接发布；unchecked（尚未验证）的会话允许尝试，
+  // 避免登录态检测抖动把实际可用的会话误判为不可用。
+  if (!session || session.healthStatus === "invalid") {
     throw new BotWorkflowError("机器人 QZone 登录态不可用，请先扫码登录", 502);
   }
 
@@ -672,6 +777,171 @@ export class BotWorkflowError extends Error {
   ) {
     super(message);
   }
+}
+
+/** callAction 时目标 bot 的 OneBot 连接不在线（如 NapCat 重连窗口）。 */
+export class OneBotConnectionUnavailableError extends BotWorkflowError {
+  constructor(message: string) {
+    super(message, 503);
+    this.name = "OneBotConnectionUnavailableError";
+  }
+}
+
+/** OneBot 动作在超时时间内未收到响应。 */
+export class OneBotActionTimeoutError extends BotWorkflowError {
+  constructor(message: string) {
+    super(message, 504);
+    this.name = "OneBotActionTimeoutError";
+  }
+}
+
+export async function reviewCampaignViaBot({
+  queue: _queue,
+  botQqUin,
+  groupId,
+  operatorQqUin,
+  displayId,
+  action,
+  comment,
+}: {
+  queue: RuntimeQueue;
+  botQqUin: string;
+  groupId?: string | null | undefined;
+  operatorQqUin: string;
+  displayId: number;
+  action: "approve" | "reject";
+  comment?: string | null | undefined;
+}) {
+  void _queue;
+  const bot = await findEnabledBot(botQqUin);
+  assertReviewGroup(bot, groupId);
+  const { operator } = await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
+
+  const campaign = await prisma.campaign.findFirst({
+    where: { tenantId: bot.tenantId, displayId },
+  });
+  if (!campaign) {
+    throw new BotWorkflowError(`竞选 #${displayId} 不存在`, 404);
+  }
+  if (campaign.status !== "pending_approval") {
+    throw new BotWorkflowError(`竞选 #${displayId} 当前不是待审核状态`, 409);
+  }
+  if (action === "reject" && !comment?.trim()) {
+    throw new BotWorkflowError("拒绝必须填写理由", 400);
+  }
+
+  const reviewed = await runWithActiveTenantLease(prisma, bot.tenantId, async (transaction) => {
+    // 指令入口的开关检查与这里之间存在窗口；写库前在事务内再确认一次插件仍启用。
+    const pluginConfig = await readTenantPluginConfig(transaction, bot.tenantId);
+    if (!pluginConfig.campaigns.enabled) {
+      throw new BotWorkflowError("投票竞选插件未开启", 409);
+    }
+    const nextStatus = action === "approve" ? "running" : "rejected";
+    const updated = await transaction.campaign.update({
+      where: { id: campaign.id },
+      data: {
+        status: nextStatus,
+        rejectReason: action === "reject" ? comment!.trim() : null,
+        startsAt: action === "approve" ? new Date() : null,
+        endsAt: action === "approve" ? new Date(Date.now() + campaign.durationHours * 3600 * 1000) : null,
+      },
+    });
+    await transaction.botAccount.update({ where: { id: bot.id }, data: { lastSeenAt: new Date() } });
+    await writeAuditLog({
+      tenantId: bot.tenantId,
+      actorId: operator.id,
+      action: `bot.review.campaign.${action === "approve" ? "approve" : "reject"}`,
+      targetType: "campaign",
+      targetId: campaign.id,
+      detail: {
+        displayId,
+        groupId: groupId ?? null,
+        comment: comment?.trim() || null,
+      },
+    }, transaction);
+    return updated;
+  });
+  if (!reviewed.active) {
+    throw new BotWorkflowError("校园墙当前不可用", 409);
+  }
+
+  return {
+    bot,
+    operator: serializeUser(operator),
+    campaign: reviewed.value,
+  };
+}
+
+export async function reviewGraduationViaBot({
+  queue: _queue,
+  botQqUin,
+  groupId,
+  operatorQqUin,
+  displayId,
+  action,
+  comment,
+}: {
+  queue: RuntimeQueue;
+  botQqUin: string;
+  groupId?: string | null | undefined;
+  operatorQqUin: string;
+  displayId: number;
+  action: "approve" | "reject";
+  comment?: string | null | undefined;
+}) {
+  void _queue;
+  const bot = await findEnabledBot(botQqUin);
+  assertReviewGroup(bot, groupId);
+  const { operator } = await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
+
+  const record = await prisma.userGraduation.findFirst({
+    where: { tenantId: bot.tenantId, displayId },
+  });
+  if (!record) {
+    throw new BotWorkflowError(`毕业去向 #${displayId} 不存在`, 404);
+  }
+  if (record.status !== "pending_approval") {
+    throw new BotWorkflowError(`毕业去向 #${displayId} 当前不是待审核状态`, 409);
+  }
+  if (action === "reject" && !comment?.trim()) {
+    throw new BotWorkflowError("拒绝必须填写理由", 400);
+  }
+
+  const reviewed = await runWithActiveTenantLease(prisma, bot.tenantId, async (transaction) => {
+    // 指令入口的开关检查与这里之间存在窗口；写库前在事务内再确认一次插件仍启用。
+    const pluginConfig = await readTenantPluginConfig(transaction, bot.tenantId);
+    if (!pluginConfig.graduation.enabled) {
+      throw new BotWorkflowError("毕业去向插件未开启", 409);
+    }
+    const nextStatus = action === "approve" ? "approved" : "rejected";
+    const updated = await transaction.userGraduation.update({
+      where: { id: record.id },
+      data: {
+        status: nextStatus,
+        rejectReason: action === "reject" ? comment!.trim() : null,
+        reviewedById: operator.id,
+        reviewedAt: new Date(),
+      },
+    });
+    await transaction.botAccount.update({ where: { id: bot.id }, data: { lastSeenAt: new Date() } });
+    await writeAuditLog({
+      tenantId: bot.tenantId,
+      actorId: operator.id,
+      action: `bot.review.graduation.${action === "approve" ? "approve" : "reject"}`,
+      targetType: "graduation",
+      targetId: record.id,
+      detail: {
+        displayId,
+        groupId: groupId ?? null,
+        comment: comment?.trim() || null,
+      },
+    }, transaction);
+    return updated;
+  });
+  if (!reviewed.active) {
+    throw new BotWorkflowError("校园墙当前不可用", 409);
+  }
+  return { bot, operator: serializeUser(operator), graduation: reviewed.value };
 }
 
 async function markBotSeen(botId: string) {

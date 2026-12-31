@@ -4,11 +4,12 @@ import { Prisma, TransactionIsolationLevel, createManyDedup } from "@campux/db";
 import { z } from "zod";
 import { requirePlatformAdmin } from "../lib/auth";
 import { writeAuditLog } from "../lib/audit";
+import { isQqForumPlatform } from "../lib/bot-workflows";
 import { prisma } from "../lib/prisma";
 import {
   assertTenantActivationAllowed,
-  assertTenantMembershipRemovalAllowed,
-  assertTenantMembershipRoleChangeAllowed,
+  assertTenantAdminMembershipRemovalAllowed,
+  assertTenantAdminRoleChangeAllowed,
   buildTenantAdminUserIds,
   isTransactionSerializationFailure,
   retryTransactionSerializationFailures,
@@ -43,10 +44,11 @@ const tenantPatchSchema = z.object({
 
 const systemSettingsPatchSchema = z.object({
   managementHost: z.string().max(255).nullable().optional(),
+  aiModerationKillSwitch: z.boolean().optional(),
 });
 
-const tenantRoleSchema = z.enum(["submitter", "reviewer", "admin"]);
-const platformAssignableRoleSchema = z.enum(["operations_admin", "system_operator", "submitter", "reviewer", "admin"]);
+const tenantRoleSchema = z.enum(["submitter", "broadcaster", "reviewer", "admin"]);
+const platformAssignableRoleSchema = z.enum(["operations_admin", "system_operator", "submitter", "broadcaster", "reviewer", "admin"]);
 
 const userMembershipCreateSchema = z.object({
   tenantId: z.string().min(1).optional(),
@@ -72,6 +74,10 @@ const systemUserRoleFilterSchema = platformAssignableRoleSchema;
 const systemUsersQuerySchema = paginationQuerySchema.extend({
   q: z.string().max(80).optional(),
   roles: z.string().optional(),
+  tenantId: z.string().optional(),
+});
+
+const auditLogsQuerySchema = paginationQuerySchema.extend({
   tenantId: z.string().optional(),
 });
 
@@ -149,7 +155,7 @@ export function toSystemTenant(tenant: SystemTenantRecord, oneBot?: BotConnectio
       enabled: bot.enabled,
       reviewGroupId: bot.reviewGroupId,
       lastSeenAt: bot.lastSeenAt?.toISOString() ?? null,
-      connection: bot.platform === "official_qq"
+      connection: isQqForumPlatform(bot.platform)
         ? { online: bot.enabled, connectionCount: bot.enabled ? 1 : 0 }
         : oneBot?.getBotConnectionStatus(bot.qqUin.toString()) ?? { online: false, connectionCount: 0 },
       publishTargets: bot.publishTargets.map((target) => ({
@@ -179,6 +185,25 @@ function manageableTenantIds(context: PlatformContext) {
   }
 
   return context.memberships.filter((membership) => membership.role === "admin").map((membership) => membership.tenantId);
+}
+
+/**
+ * 平台级角色（系统运维 / 运营管理员）本身不带租户归属：
+ * 一旦指定了租户筛选，就必须再要求该用户在这个租户里有成员记录，
+ * 否则「按租户筛选运营管理员」会把其它墙的运营管理一起列出来。
+ *
+ * 注意：这里只要求「存在任意一条 membership」，不校验 membership.role。
+ * 也就是说，某墙的 submitter / 审核员只要全局角色是 operations_admin，
+ * 也会被算作该墙的运营管理。这是有意为之（成员即算），不要改成只认 admin。
+ */
+export function platformRoleCondition(
+  role: "system_operator" | "operations_admin",
+  tenantIds: string[] | null,
+): Prisma.UserWhereInput {
+  return {
+    systemRole: role,
+    ...(tenantIds === null ? {} : { memberships: { some: { tenantId: { in: tenantIds } } } }),
+  };
 }
 
 function assertCanManageTenant(context: PlatformContext, tenantId: string, reply: FastifyReply) {
@@ -275,12 +300,10 @@ function tenantDomainSuffixForResponse(config: CampuxConfig) {
 export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, config: CampuxConfig, oneBot?: OneBotRuntime) {
   app.get("/api/system/settings", async (request, reply) => {
     const context = await requirePlatformAdmin(request, reply);
-    if (!isSystemOperator(context)) {
-      return reply.code(403).send({ message: "只有系统运维可以查看全局设置" });
-    }
-
+    if (!isSystemOperator(context)) return reply.code(403).send({ message: "只有系统运维可以查看全局设置" });
     return {
       managementHost: await getManagementHost(),
+      aiModerationKillSwitch: (await prisma.systemSetting.findUnique({ where: { key: "ai_moderation_kill_switch" }, select: { value: true } }))?.value === "true",
     };
   });
 
@@ -296,33 +319,23 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
       if (conflict) return conflict;
     }
 
-    if (body.managementHost !== undefined) {
-      if (normalizedManagementHost) {
-        await prisma.systemSetting.upsert({
-          where: { key: "management_host" },
-          update: { value: normalizedManagementHost },
-          create: { key: "management_host", value: normalizedManagementHost },
-        });
-      } else {
-        await prisma.systemSetting.deleteMany({
-          where: { key: "management_host" },
-        });
-      }
-
-      await writeAuditLog({
-        tenantId: null,
-        actorId: context.user.id,
-        action: "system.settings.update",
-        targetType: "system_setting",
-        targetId: "management_host",
-        detail: {
-          managementHost: normalizedManagementHost,
-        },
+    if (body.aiModerationKillSwitch !== undefined) {
+      await prisma.$transaction(async (tx) => {
+        await tx.systemSetting.upsert({ where: { key: "ai_moderation_kill_switch" }, update: { value: String(body.aiModerationKillSwitch) }, create: { key: "ai_moderation_kill_switch", value: String(body.aiModerationKillSwitch) } });
+        await writeAuditLog({ tenantId: null, actorId: context.user.id, action: "system.ai_moderation.kill_switch", targetType: "system_setting", targetId: "ai_moderation_kill_switch", detail: { enabled: body.aiModerationKillSwitch } }, tx);
       });
     }
-
+    if (body.managementHost !== undefined) {
+      if (normalizedManagementHost) {
+        await prisma.systemSetting.upsert({ where: { key: "management_host" }, update: { value: normalizedManagementHost }, create: { key: "management_host", value: normalizedManagementHost } });
+      } else {
+        await prisma.systemSetting.deleteMany({ where: { key: "management_host" } });
+      }
+      await writeAuditLog({ tenantId: null, actorId: context.user.id, action: "system.settings.update", targetType: "system_setting", targetId: "management_host", detail: { managementHost: normalizedManagementHost } });
+    }
     return {
       managementHost: await getManagementHost(),
+      aiModerationKillSwitch: (await prisma.systemSetting.findUnique({ where: { key: "ai_moderation_kill_switch" }, select: { value: true } }))?.value === "true",
     };
   });
 
@@ -602,7 +615,9 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
       // If persistence fails, the catch path below reconciles the fence to the
       // authoritative persisted status.
       runtimeTransitionAttempted = true;
-      oneBot?.disconnectTenant(params.tenantId);
+      // 先等它把缓冲里的私聊发完再改状态：状态一旦提交，findEnabledBot 就会判定墙已停用，
+      // 缓冲会被重排然后又被清掉，等于悄悄丢消息。
+      await oneBot?.disconnectTenant(params.tenantId);
     }
     const persistTenant = () => retryTransactionSerializationFailures(
       () => prisma.$transaction(async (tx: Prisma.TransactionClient) => {
@@ -655,7 +670,7 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
         if (persisted?.status === "active") {
           oneBot?.activateTenant(params.tenantId);
         } else if (persisted) {
-          oneBot?.disconnectTenant(params.tenantId);
+          void oneBot?.disconnectTenant(params.tenantId);
         }
       }
       if (error instanceof TenantDomainCompensationError) {
@@ -741,8 +756,8 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
     if (roleFilters.length > 0) {
       const roleFilterTenantIds = query.tenantId ? [query.tenantId] : scopedTenantIds;
       const roleConditions: Prisma.UserWhereInput[] = [
-        ...(includeSystemOperator ? [{ systemRole: "system_operator" as const }] : []),
-        ...(includeOperationsAdmin ? [{ systemRole: "operations_admin" as const }] : []),
+        ...(includeSystemOperator ? [platformRoleCondition("system_operator", roleFilterTenantIds)] : []),
+        ...(includeOperationsAdmin ? [platformRoleCondition("operations_admin", roleFilterTenantIds)] : []),
       ];
 
       if (tenantRoleFilters.length > 0) {
@@ -888,7 +903,11 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
             const adminCount = await tx.tenantMembership.count({
               where: { tenantId: tenant.id, role: "admin" },
             });
-            assertTenantMembershipRoleChangeAllowed({
+            assertTenantAdminRoleChangeAllowed({
+              actorSystemRole: context.user.systemRole,
+              actorUserId: context.user.id,
+              targetUserId: user.id,
+              targetSystemRole: user.systemRole,
               currentRole: existingMembership.role,
               nextRole: tenantRole,
               adminCount,
@@ -965,13 +984,38 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
           if (!existingMembership) {
             return null;
           }
+          if (existingMembership.user.systemRole === "operations_admin" || existingMembership.user.systemRole === "system_operator") {
+            return reply.code(403).send({
+              message: "运营管理员或系统运维的成员身份受保护，不能移除",
+            });
+          }
           assertCanManageTenant(context, existingMembership.tenantId, reply);
+
+          // Hierarchy: system_operator > operations_admin > tenant admin.
+          // An operations_admin must not remove a system_operator.
+          const targetSystemRole = existingMembership.user.systemRole;
+          const actorSystemRole = context.user.systemRole;
+          const systemRank: Record<string, number> = {
+            system_operator: 3,
+            operations_admin: 2,
+          };
+          const targetRank = systemRank[targetSystemRole ?? ""] ?? 0;
+          const actorRank = systemRank[actorSystemRole ?? ""] ?? 0;
+          if (targetRank > actorRank) {
+            return reply.code(403).send({
+              message: "权限不足：无法移除比自己级别更高的成员",
+            });
+          }
 
           if (existingMembership.role === "admin") {
             const adminCount = await tx.tenantMembership.count({
               where: { tenantId: existingMembership.tenantId, role: "admin" },
             });
-            assertTenantMembershipRemovalAllowed({
+            assertTenantAdminMembershipRemovalAllowed({
+              actorSystemRole: context.user.systemRole,
+              actorUserId: context.user.id,
+              targetUserId: existingMembership.user.id,
+              targetSystemRole: existingMembership.user.systemRole,
               role: existingMembership.role,
               adminCount,
             });
@@ -1079,9 +1123,12 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
 
   app.get("/api/system/audit-logs", async (request, reply) => {
     const context = await requirePlatformAdmin(request, reply);
-    const query = paginationQuerySchema.parse(request.query);
+    const query = auditLogsQuerySchema.parse(request.query);
     const tenantIds = manageableTenantIds(context);
-    const where: Prisma.AuditLogWhereInput = tenantIds === null ? {} : { tenantId: { in: tenantIds } };
+    if (!canReadAuditLogTenant({ manageableTenantIds: tenantIds, tenantId: query.tenantId })) {
+      return reply.code(403).send({ message: "无权查看该校园墙的审计日志" });
+    }
+    const where = buildAuditLogWhere({ manageableTenantIds: tenantIds, tenantId: query.tenantId });
     const [total, logs] = await Promise.all([
       prisma.auditLog.count({ where }),
       prisma.auditLog.findMany({
@@ -1124,6 +1171,21 @@ export function registerSystemRoutes(app: FastifyInstance, queue: RuntimeQueue, 
       })),
     };
   });
+}
+
+export function canReadAuditLogTenant({ manageableTenantIds, tenantId }: { manageableTenantIds: string[] | null; tenantId?: string | null | undefined }) {
+  if (!tenantId) {
+    return true;
+  }
+  return manageableTenantIds === null || manageableTenantIds.includes(tenantId);
+}
+
+export function buildAuditLogWhere({ manageableTenantIds, tenantId }: { manageableTenantIds: string[] | null; tenantId?: string | null | undefined }): Prisma.AuditLogWhereInput {
+  const scope: Prisma.AuditLogWhereInput = manageableTenantIds === null ? {} : { tenantId: { in: manageableTenantIds } };
+  if (!tenantId) {
+    return scope;
+  }
+  return { ...scope, tenantId };
 }
 
 function toPagination(page: number, limit: number, total: number) {

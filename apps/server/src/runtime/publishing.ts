@@ -9,22 +9,46 @@ import {
   QZonePublishError,
 } from "@campux/integrations";
 import { renderPostCard } from "@campux/render";
-import { BotWorkflowError, qzoneCookieDomain } from "../lib/bot-workflows";
+import { BotWorkflowError, isQqForumPlatform, qzoneCookieDomain } from "../lib/bot-workflows";
 import { serializeAssignedPostTags } from "../lib/post-tags";
 import { prisma } from "../lib/prisma";
 import { decryptJson } from "../lib/secret-json";
 import { checkAndUpdateQZoneSession, markQZoneSessionInvalidForBot } from "../lib/qzone-cookies";
-import { isQZoneProtocolAutoRefreshCooldownError } from "../lib/qzone-auto-refresh";
+import { isQZoneProtocolAutoRefreshCooldownError, isQZoneProtocolAutoRefreshTransientError } from "../lib/qzone-auto-refresh";
 import { BATCH_CAPTION_SEPARATOR_LLM, BATCH_CAPTION_SEPARATOR_PLAIN, joinBatchCaptions } from "./publish-batching";
 import { generatePublishSummary } from "./publish-summary";
-import { readTenantPublishLlmSummaryEnabled } from "../lib/tenant-metadata";
+import {
+  listTenantSuccessfulPublishPostIds,
+  readTenantPublishRateLimits,
+  publishRateLimitWindowStart,
+  nextPublishRateLimitWindowEnd,
+  readTenantPublishLlmSummaryEnabled,
+  readTenantOperateMode,
+} from "../lib/tenant-metadata";
 import { imageStorageHardMaxBytes } from "../lib/image-upload-policy";
 import { readSvgAvatarDataUrl } from "../lib/svg-avatars";
 import { createOfficialQqForumThread, OfficialQqPublishOutcomeUnknownError } from "./official-qq";
+import { createPersonalQqForumThread, PersonalQqPublishOutcomeUnknownError } from "./personal-qq";
 import { buildPublicForumMediaUrl } from "../lib/public-forum-media";
 import type { RuntimeJob, RuntimeQueue } from "./queue";
 import { isTenantRuntimeActiveStatus, tenantRuntimeRelationFilter } from "../lib/tenant-runtime";
 import { runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
+import { readTenantPluginConfig, type TenantPluginConfig } from "../lib/tenant-plugin-config";
+
+const emptyColorSelection: TenantPluginConfig["colorSelection"] = {
+  enabled: false,
+  backgroundColors: [],
+  textColors: [],
+};
+
+/** 发布渲染时解析多彩投稿的颜色预设；读不到配置时回落旧版颜色映射。 */
+async function readPublishColorSelection(tenantId: string): Promise<TenantPluginConfig["colorSelection"]> {
+  try {
+    return (await readTenantPluginConfig(prisma, tenantId)).colorSelection;
+  } catch {
+    return emptyColorSelection;
+  }
+}
 
 const maxPublishAttempts = 3;
 export const defaultPublishIntervalSeconds = 10;
@@ -32,6 +56,11 @@ export const republishFailureRetryDelayMs = 12 * 60 * 60 * 1000;
 export const republishFailureSweepIntervalMs = 15 * 60 * 1000;
 export const orphanPublishingPostRecoveryAgeMs = 10 * 60 * 1000;
 export const interruptedPublishAttemptMessage = "发布进程中断，远端结果不确定；为避免重复发布，系统未自动重试";
+/**
+ * cookies 距上次协议刷新超过这个时长时，发布前主动刷新一次。
+ * 心跳只验证访客接口，长时间不发稿后图片上传接口可能先失效，靠这个兜底避免第一单必踩 -100。
+ */
+export const qzoneCookiePreflightRefreshAgeMs = 6 * 60 * 60 * 1000;
 const ambiguousPublishNoRetryMarker = "远端可能已接收，为避免重复发布未自动重试";
 const batchFanoutAuditPrefix = "批量发布：已生成 ";
 const incompleteBatchFanoutAuditComment = "历史批量发布任务落库不完整，系统已安全终止剩余任务；请人工核对后再决定是否重发";
@@ -90,14 +119,44 @@ const publishSkipReasons = {
 
 type PublishScheduleClient = typeof prisma | Prisma.TransactionClient;
 
+export function countDistinctQuotaManuscripts(logPostIds: string[], reservations: Array<{ postId: string; periodType: string; periodStart: Date; status: string }>, periodType: "hourly" | "daily", periodStart: Date, excludeIds: readonly string[] = []) {
+  const excluded = new Set(excludeIds);
+  const manuscripts = new Set(logPostIds.filter((id) => !excluded.has(id)));
+  for (const row of reservations) {
+    if ((row.status === "reserved" || row.status === "consumed")
+      && row.periodType === periodType
+      && row.periodStart.getTime() === periodStart.getTime()
+      && !excluded.has(row.postId)) manuscripts.add(row.postId);
+  }
+  return manuscripts.size;
+}
+
+export function assignedQuotaAt(reservations: Array<{ periodType: string; periodStart: Date; status: string }>, limits: { hourly: number; daily: number }, now?: Date) {
+  const required = (["hourly", "daily"] as const).filter((type) => limits[type] > 0);
+  if (!required.length) return null;
+  const active = reservations.filter((row) => row.status === "reserved");
+  const assignedStarts = required.map((type) => {
+    const windowStart = now
+      ? publishRateLimitWindowStart(now, type === "hourly" ? "hour" : "day").getTime()
+      : Number.NEGATIVE_INFINITY;
+    const starts = active
+      .filter((row) => row.periodType === type && row.periodStart.getTime() >= windowStart)
+      .map((row) => row.periodStart.getTime());
+    return starts.length ? Math.max(...starts) : null;
+  });
+  if (assignedStarts.some((start) => start === null)) return null;
+  return new Date(Math.max(...assignedStarts as number[]));
+}
+
 type PublishingNotifier = {
   notifyPublishSucceeded(postId: string, targetId: string, externalId: string): Promise<void>;
   notifyAuthorPublishSucceeded?(postId: string): Promise<void>;
   notifyPublishFailed(postId: string, targetId: string, message: string, options?: { needsLogin?: boolean; nextRunAt?: Date | null }): Promise<void>;
+  notifyPublishRetryScheduled?(postId: string, targetId: string, message: string, options?: { nextRunAt?: Date | null }): Promise<void>;
   notifyPublishWaitingForCookies?(postId: string, targetId: string, message: string): Promise<void>;
   notifyQZoneCookiesInvalid?(botAccountId: string, message: string, options?: { autoRefreshError?: string | null }): Promise<void>;
   handleQZoneSessionHealth?(botAccountId: string, status: "available" | "invalid" | "unchecked", message: string, options?: { source?: string; autoRefreshError?: string | null }): Promise<void>;
-  refreshQZoneCookiesByProtocol?(botAccountId: string, reason: "publish_login_required" | "publish_preflight_invalid"): Promise<{ cookieNames: string[] }>;
+  refreshQZoneCookiesByProtocol?(botAccountId: string, reason: "publish_login_required" | "publish_preflight_invalid" | "publish_preflight_stale"): Promise<{ cookieNames: string[] }>;
 };
 
 async function reportQZoneHealth(
@@ -269,6 +328,192 @@ async function markPublishAttemptSkipped(attemptId: string, attempt: { postId: s
     },
   });
   await refreshAttemptPostStatuses(attempt);
+}
+
+/**
+ * 墙已切到无 Bot 模式时，把队列里残留的自动发布任务作废。
+ *
+ * 安全要点（评审指出过）：
+ * 1. Prisma 的 `updateMany` **不支持**嵌套 `logs.create`，所以日志必须单独写；
+ * 2. attempt 的更新必须带状态条件——快照到写入之间 worker 可能已把 `queued` 认领成 `running`，
+ *    无条件覆盖会把正在发出的任务标成 skipped，随后照样发出去，运营者再手动发就重复了；
+ * 3. 只有在「所有目标都确实没发出去」时才能把稿件退回 `approved`。若已有目标成功或在跑，
+ *    保留原状态，否则稿件会从「已发布」和「待发布」里同时消失。
+ */
+/** 无 Bot 模式切换导致的中止标记：聚合状态推导不能把它当成“发布完成”。 */
+export const manualModeHaltSkipPrefix = "manual_mode_halt:";
+export const manualModeHaltSkipReason = `${manualModeHaltSkipPrefix} 校园墙已切换到无 Bot 模式，自动发布已停止`;
+
+function isManualModeHaltSkip(attempt: { status: string; lastError?: string | null }) {
+  return attempt.status === "skipped" && (attempt.lastError ?? "").startsWith(manualModeHaltSkipPrefix);
+}
+
+/**
+ * halt 守卫发现「已有兄弟目标成功」时调用：
+ * 这次 halt 让最后一个待发目标退出后，可能再没有任何 attempt 会去刷新聚合状态
+ * （成功的那次早已刷新过、把稿件留在 publishing/partially_failed）。
+ * 这里在 halt 事务内补一次对账：把“已结算且含成功”的稿件推进到它的终态；
+ * 有成功目标时稿件保持 published/partially_failed，绝不退回待发布。
+ */
+async function reconcilePostsWithSuccessfulSibling(
+  transaction: Prisma.TransactionClient,
+  input: { tenantId: string; batchId: string | null; postId: string },
+) {
+  const { tenantId, batchId, postId } = input;
+  const postIds = batchId
+    ? (await transaction.publishBatchItem.findMany({ where: { batchId }, select: { postId: true } })).map((item) => item.postId)
+    : [postId];
+  if (postIds.length === 0) {
+    return;
+  }
+  const attempts = await transaction.publishAttempt.findMany({
+    where: batchId ? { batchId } : { postId },
+    select: { postId: true, status: true, nextRunAt: true, lastError: true, publishTarget: { select: { required: true } } },
+  });
+  for (const id of postIds) {
+    // 批量 attempt 都挂在锚点 postId 上、覆盖整批成员，直接用整批结果推导；
+    // 单稿模式的查询已按 postId 过滤，无需再筛。
+    const aggregate = deriveAggregateStatus(attempts);
+    if (!aggregate) {
+      continue;
+    }
+    // 只推进“已结算且成功”的终态；never 把稿件退回待发布。
+    if (aggregate.status !== "published" && aggregate.status !== "partially_failed") {
+      continue;
+    }
+    const post = await transaction.post.findUnique({ where: { id }, select: { status: true } });
+    if (!post || (post.status !== "publishing" && post.status !== "partially_failed")) {
+      continue;
+    }
+    await transaction.post.update({
+      where: { id },
+      data: {
+        status: aggregate.status,
+        logs: {
+          create: {
+            tenantId,
+            // 嵌套 create 由父级 post.update 提供 postId，不能再显式传入（Prisma 类型不允许）。
+            oldStatus: post.status,
+            newStatus: aggregate.status,
+            comment: "切到无 Bot 模式，其余发布目标已停止；按已完成的目标对账稿件状态",
+          },
+        },
+      },
+    });
+    if (batchId) {
+      const batchStatus = batchStatusFromPostStatus[aggregate.status];
+      if (batchStatus) {
+        await transaction.publishBatch.updateMany({
+          where: { id: batchId, status: { in: ["publishing", "partially_failed", "failed"] } },
+          data: { status: batchStatus },
+        });
+      }
+    }
+  }
+}
+
+/**
+ * 在“作废 attempt”的同一事务里完成切到无 Bot 模式的收尾，避免第二步失败后稿件永远停在发布中：
+ * - 已有目标成功或在跑：保留现状，交给它刷新聚合状态；
+ * - 还有目标待发：等它自己收尾，避免抢先退回后又被改回；
+ * - 全部结束且没有成功：稿件退回待发布；批次置失败终态，
+ *   避免重启恢复时把全部 skipped 的批次误判成已发布。
+ */
+async function finalizeManualModeHalt(
+  transaction: Prisma.TransactionClient,
+  input: { attemptId: string; tenantId: string; postId: string; batchId: string | null },
+) {
+  const { attemptId, tenantId, postId, batchId } = input;
+  // 批量发布的所有目标 attempt 共用 anchor postId，必须按 batchId 查兄弟目标，
+  // 否则非 anchor 稿件会漏掉“已有目标成功/在跑”的保护，被退回后重复发布。
+  const siblings = await transaction.publishAttempt.findMany({
+    where: batchId ? { batchId, id: { not: attemptId } } : { postId, id: { not: attemptId } },
+    select: { status: true, nextRunAt: true, lastError: true },
+  });
+  const hasLiveOrDoneSibling = siblings.some((sibling) => sibling.status === "running" || sibling.status === "succeeded");
+  if (hasLiveOrDoneSibling) {
+    // 有目标成功或在跑：稿件不能退回待发布（可能已发出去了）。
+    // 但聚合状态也要同步对账——见下方“已结算集合含成功”的说明，避免稿件永久卡在发布中。
+    await reconcilePostsWithSuccessfulSibling(transaction, { tenantId, batchId, postId });
+    return;
+  }
+  const stillPending = siblings.some((sibling) =>
+    sibling.status === "queued"
+    || sibling.status === "running"
+    || sibling.status === "waiting_cookies"
+    || (sibling.status === "failed" && sibling.nextRunAt !== null));
+  if (stillPending) {
+    return;
+  }
+  // 模糊失败（远端可能已接收但结果未知）不能当成普通失败：
+  // 把稿件退回 approved 会让运营者手动重发，造成重复的公开说说。
+  // 保留 publishing/partially_failed，由运营者在管理页按详情决定。
+  const hasAmbiguousSibling = siblings.some((sibling) =>
+    sibling.status === "failed" && (sibling.lastError ?? "").includes(ambiguousPublishNoRetryMarker));
+  if (hasAmbiguousSibling) {
+    return;
+  }
+
+  const postIds = batchId
+    ? (await transaction.publishBatchItem.findMany({ where: { batchId }, select: { postId: true } })).map((item) => item.postId)
+    : [postId];
+  for (const id of postIds) {
+    const updated = await transaction.post.updateMany({
+      where: { id, tenantId, status: { in: ["publishing", "partially_failed", "failed"] } },
+      data: { status: "approved" },
+    });
+    if (updated.count === 0) {
+      continue;
+    }
+    // 待发布队列按 batchItem: {is: null} 过滤：退回稿件时必须把批次条目一起摘除，
+    // 否则这条稿件在待发布面板里找不到，滞留计数也不含它。
+    await transaction.publishBatchItem.deleteMany({ where: { postId: id } });
+    // 日志单独写：updateMany 不支持嵌套关系写入。
+    await transaction.postLog.create({
+      data: {
+        tenantId,
+        postId: id,
+        oldStatus: "publishing",
+        newStatus: "approved",
+        comment: "校园墙已切换到无 Bot 模式，自动发布已停止，稿件退回待发布",
+      },
+    });
+  }
+  if (batchId) {
+    await transaction.publishBatch.updateMany({
+      where: { id: batchId, status: { in: ["publishing", "partially_failed", "failed"] } },
+      data: { status: "failed" },
+    });
+  }
+}
+
+async function haltAttemptForManualMode(
+  logger: FastifyBaseLogger,
+  attemptId: string,
+  tenantId: string,
+  postId: string,
+  batchId: string | null,
+): Promise<boolean> {
+  try {
+    await prisma.$transaction(async (transaction) => {
+      // 条件更新：只有仍未被认领的任务才作废。
+      const updated = await transaction.publishAttempt.updateMany({
+        where: { id: attemptId, status: { in: ["queued", "failed", "waiting_cookies"] } },
+        data: { status: "skipped", lastError: manualModeHaltSkipReason, nextRunAt: null },
+      });
+      if (updated.count === 0) {
+        // 已被 worker 认领或已结束：不改任何状态，交给它自己按新模式复查。
+        return;
+      }
+      await finalizeManualModeHalt(transaction, { attemptId, tenantId, postId, batchId });
+    });
+    logger.info({ attemptId, tenantId, postId }, "publish attempt halted because tenant switched to manual mode");
+    return true;
+  } catch (error) {
+    logger.warn({ error, attemptId, tenantId }, "failed to halt publish attempt for manual mode");
+    // 交给调用方重新入队：纯日志会丢掉当前 job，attempt 永远停在 queued。
+    return false;
+  }
 }
 
 export function registerPublishingWorker(queue: RuntimeQueue, logger: FastifyBaseLogger, config: CampuxConfig, notifier?: PublishingNotifier) {
@@ -642,15 +887,22 @@ export async function requeueExpiredFailedPublishAttempts(queue: RuntimeQueue, l
   const attempts = candidates.filter((attempt) => shouldAutomaticallyRequeueFailedAttempt(attempt.lastError));
 
   for (const attempt of attempts) {
-    const { attempt: updated, nextRunAt } = await schedulePublishAttempt({
-      tenantId: attempt.tenantId,
-      postId: attempt.postId,
-      publishTargetId: attempt.publishTargetId,
-      botAccountId: attempt.publishTarget.botAccountId,
-      batchId: attempt.batchId,
-      intervalSeconds: attempt.publishTarget.publishDelaySeconds,
-      excludeAttemptId: attempt.id,
-      resetAttempt: true,
+    const { attempt: updated, nextRunAt } = await prisma.$transaction(async (tx) => {
+      await lockPublishQuota(tx, attempt.tenantId);
+      const quotaPostIds = await quotaReservationPostIdsForAttempt(tx, attempt);
+      const quotaAtValues = await reserveTenantPublishQuota(tx, attempt.tenantId, quotaPostIds);
+      const quotaAt = quotaAtValues.reduce<Date | null>((latest, value) => !latest || value > latest ? value : latest, null);
+      return schedulePublishAttemptInTransaction(tx, {
+        tenantId: attempt.tenantId,
+        postId: attempt.postId,
+        publishTargetId: attempt.publishTargetId,
+        botAccountId: attempt.publishTarget.botAccountId,
+        batchId: attempt.batchId,
+        intervalSeconds: attempt.publishTarget.publishDelaySeconds,
+        excludeAttemptId: attempt.id,
+        resetAttempt: true,
+        quotaAt: quotaAt ?? null,
+      });
     });
     enqueueAttempt(queue, updated.tenantId, updated.id, nextRunAt);
     await prisma.postLog.create({
@@ -700,63 +952,6 @@ export function publishTargetIntervalSeconds(target: { publishDelaySeconds: numb
   return target.publishDelaySeconds ?? null;
 }
 
-interface ScheduleAndEnqueueFanoutOptions {
-  queue: RuntimeQueue;
-  tenantId: string;
-  postId: string;
-  batchId?: string | null;
-  targets: Array<{ id: string; botAccountId: string; publishDelaySeconds: number | null }>;
-  resetAttempt?: boolean;
-}
-
-/**
- * Shared helper: schedule publish attempts for each target and enqueue them.
- * Used by both enqueuePublishFanout and requeuePublishFanout to keep behavior aligned.
- *
- * All scheduling happens in a single transaction so that either all targets succeed
- * or none do, preventing orphaned PublishAttempt records without queue jobs.
- *
- * Enqueueing uses enqueueUnique with a stable dedupe key (postId:publishTargetId or
- * batchId:publishTargetId) to ensure each attempt produces at most one publishPost job.
- */
-async function scheduleAndEnqueueFanoutAttempts(options: ScheduleAndEnqueueFanoutOptions) {
-  const { queue, tenantId, postId, batchId, targets, resetAttempt } = options;
-
-  const scheduledAttempts = await prisma.$transaction(async (tx) => {
-    const results = [];
-    for (const target of targets) {
-      const scheduleOptions: SchedulePublishAttemptOptions = {
-        tenantId,
-        postId,
-        publishTargetId: target.id,
-        botAccountId: target.botAccountId,
-        intervalSeconds: publishTargetIntervalSeconds(target),
-        resetAttempt: resetAttempt ?? false,
-      };
-      if (batchId !== undefined) {
-        scheduleOptions.batchId = batchId;
-      }
-      const scheduled = await schedulePublishAttemptInTransaction(tx, scheduleOptions);
-      results.push({ scheduled, targetId: target.id });
-    }
-    return results;
-  }, {
-    maxWait: 5_000,
-    timeout: 30_000,
-  });
-
-  // Enqueue all attempts after successful transaction commit using unique keys
-  // to prevent duplicate jobs for the same (postId, publishTargetId) or (batchId, publishTargetId)
-  for (const { scheduled, targetId } of scheduledAttempts) {
-    const dedupeKey = batchId
-      ? `publish:${batchId}:${targetId}`
-      : `publish:${postId}:${targetId}`;
-    enqueueAttemptUnique(queue, tenantId, scheduled.attempt.id, dedupeKey, scheduled.nextRunAt);
-  }
-
-  return scheduledAttempts.map(({ scheduled }) => scheduled.attempt);
-}
-
 export async function enqueuePublishFanout(queue: RuntimeQueue, tenantId: string, postId: string, actorId?: string | null) {
   const post = await prisma.post.findUnique({
     where: {
@@ -803,28 +998,19 @@ export async function enqueuePublishFanout(queue: RuntimeQueue, tenantId: string
     },
   });
 
-  const attempts = await prisma.$transaction(async (tx) => {
+  // 锁内完成状态变更与 attempt 落库；锁释放后才 enqueue。
+  // 与 enqueueBatchPublishFanout 一致：并发方等锁后重读，会看到 active/succeeded attempts 并 skip。
+  const scheduledAttempts = await prisma.$transaction(async (tx) => {
     await lockPublishFanout(tx, tenantId, `post:${postId}`);
     const currentPost = await tx.post.findUnique({
       where: { id: postId },
-      select: {
-        status: true,
-        publishAttempts: {
-          select: { id: true, status: true },
-        },
-      },
+      select: { status: true, publishAttempts: { select: { id: true, status: true } } },
     });
-    if (
-      !currentPost
-      || shouldSkipPublishFanout({
-        ownerStatus: currentPost.status,
-        attempts: currentPost.publishAttempts,
-      })
-    ) {
-      return [];
-    }
-
+    if (!currentPost || shouldSkipPublishFanout({ ownerStatus: currentPost.status, attempts: currentPost.publishAttempts })) return [];
+    const quotaSlots = await reserveTenantPublishQuota(tx, tenantId, [postId]);
+    const quotaAt = quotaSlots[0] ?? null;
     if (targets.length === 0) {
+      await tx.tenantPublishQuotaReservation.updateMany({ where: { tenantId, postId, status: "reserved" }, data: { status: "consumed" } });
       await tx.post.update({
         where: { id: postId },
         data: {
@@ -858,23 +1044,36 @@ export async function enqueuePublishFanout(queue: RuntimeQueue, tenantId: string
         },
       },
     });
-    return targets;
+
+    const results = [];
+    for (const target of targets) {
+      const scheduled = await schedulePublishAttemptInTransaction(tx, {
+        tenantId,
+        postId,
+        publishTargetId: target.id,
+        botAccountId: target.botAccountId,
+        intervalSeconds: publishTargetIntervalSeconds(target),
+        quotaAt: quotaAt,
+      });
+      results.push(scheduled);
+    }
+    return results;
   }, {
     maxWait: 5_000,
     timeout: 30_000,
   });
-  // Use the transaction's returned result as the sole gate: it returns [] when
-  // fanout is skipped or no targets exist, and the targets array otherwise.
-  if (!targets || targets.length === 0) {
+
+  if (scheduledAttempts.length === 0) {
     return [];
   }
-  return scheduleAndEnqueueFanoutAttempts({
-    queue,
-    tenantId,
-    postId,
-    targets,
-    resetAttempt: false,
-  });
+
+  // attempt 已在同一把锁事务内落库；锁外只负责入队。
+  for (const scheduled of scheduledAttempts) {
+    const dedupeKey = `publish:${postId}:${scheduled.attempt.publishTargetId}`;
+    enqueueAttemptUnique(queue, tenantId, scheduled.attempt.id, dedupeKey, scheduled.nextRunAt);
+  }
+
+  return scheduledAttempts.map(({ attempt }) => attempt);
 }
 
 export async function requeuePublishFanout(queue: RuntimeQueue, tenantId: string, postId: string, actorId?: string | null) {
@@ -912,38 +1111,66 @@ export async function requeuePublishFanout(queue: RuntimeQueue, tenantId: string
     return [];
   }
 
-  // Serialize concurrent requeue scheduling for the same post
-  await prisma.$transaction(async (tx) => {
+  // 锁内完成状态变更与 attempt 落库；锁释放后才 enqueue。
+  // 与 enqueuePublishFanout / enqueueBatchPublishFanout 一致，避免并发 requeue 双入队。
+  const scheduledAttempts = await prisma.$transaction(async (tx) => {
     await lockPublishFanout(tx, tenantId, `requeue:${postId}`);
+    await lockPublishQuota(tx, tenantId);
+    const currentPost = await tx.post.findUnique({
+      where: { id: postId },
+      select: { id: true, status: true },
+    });
+    if (!currentPost) {
+      return [];
+    }
+    const [quotaAt] = await reserveTenantPublishQuota(tx, tenantId, [postId]);
+
+    await tx.post.update({
+      where: {
+        id: postId,
+      },
+      data: {
+        status: "publishing",
+        logs: {
+          create: {
+            tenantId,
+            actorId: actorId ?? null,
+            newStatus: "publishing",
+            comment: `手动重发，已重置 ${targets.length} 个发布任务并重新排队`,
+          },
+        },
+      },
+    });
+
+    const results = [];
+    for (const target of targets) {
+      const scheduled = await schedulePublishAttemptInTransaction(tx, {
+        tenantId,
+        postId,
+        publishTargetId: target.id,
+        botAccountId: target.botAccountId,
+        intervalSeconds: publishTargetIntervalSeconds(target),
+        quotaAt: quotaAt ?? null,
+        resetAttempt: true,
+      });
+      results.push(scheduled);
+    }
+    return results;
   }, {
     maxWait: 5_000,
     timeout: 30_000,
   });
 
-  await prisma.post.update({
-    where: {
-      id: postId,
-    },
-    data: {
-      status: "publishing",
-      logs: {
-        create: {
-          tenantId,
-          actorId: actorId ?? null,
-          newStatus: "publishing",
-          comment: `手动重发，已重置 ${targets.length} 个发布任务并重新排队`,
-        },
-      },
-    },
-  });
+  if (scheduledAttempts.length === 0) {
+    return [];
+  }
 
-  return scheduleAndEnqueueFanoutAttempts({
-    queue,
-    tenantId,
-    postId,
-    targets,
-    resetAttempt: true,
-  });
+  for (const scheduled of scheduledAttempts) {
+    const dedupeKey = `publish:${postId}:${scheduled.attempt.publishTargetId}`;
+    enqueueAttemptUnique(queue, tenantId, scheduled.attempt.id, dedupeKey, scheduled.nextRunAt);
+  }
+
+  return scheduledAttempts.map(({ attempt }) => attempt);
 }
 
 /**
@@ -1027,6 +1254,10 @@ export async function enqueueBatchPublishFanout(queue: RuntimeQueue, tenantId: s
       return [];
     }
 
+    // Each manuscript in the batch consumes one quota unit.
+    await lockPublishQuota(tx, tenantId);
+    const quotaSlots = await reserveTenantPublishQuota(tx, tenantId, postIds);
+
     await tx.publishBatch.update({
       where: { id: batch.id },
       data: { status: "publishing" },
@@ -1034,6 +1265,7 @@ export async function enqueueBatchPublishFanout(queue: RuntimeQueue, tenantId: s
 
     if (targets.length === 0) {
       for (const postId of postIds) {
+        await tx.tenantPublishQuotaReservation.updateMany({ where: { tenantId, postId, status: "reserved" }, data: { status: "consumed" } });
         await tx.post.update({
           where: { id: postId },
           data: {
@@ -1075,6 +1307,7 @@ export async function enqueueBatchPublishFanout(queue: RuntimeQueue, tenantId: s
       });
     }
 
+    const batchQuotaAt = quotaSlots.length ? new Date(Math.max(...quotaSlots.map((slot) => slot.getTime()))) : null;
     const scheduledAttempts = [];
     for (const target of targets) {
       const scheduled = await schedulePublishAttemptInTransaction(tx, {
@@ -1084,6 +1317,7 @@ export async function enqueueBatchPublishFanout(queue: RuntimeQueue, tenantId: s
         botAccountId: target.botAccountId,
         batchId: batch.id,
         intervalSeconds: publishTargetIntervalSeconds(target),
+        quotaAt: batchQuotaAt,
       });
       scheduledAttempts.push(scheduled);
     }
@@ -1159,6 +1393,29 @@ export function resolveEarliestPublishDispatchAt(options: {
   return new Date(Math.max(options.now.getTime(), latestActivityAtMs + intervalMs));
 }
 
+export async function resolveTenantPublishQuotaDeferral(tenantId: string, now: Date, client: PublishScheduleClient = prisma, excludePostId?: string, excludePostIds: string[] = []): Promise<Date | null> {
+  const limits = await readTenantPublishRateLimits(client, tenantId);
+  const hourStart = publishRateLimitWindowStart(now, "hour");
+  const dayStart = publishRateLimitWindowStart(now, "day");
+  const excludedPostIds = new Set([...(excludePostId ? [excludePostId] : []), ...excludePostIds]);
+  const reservationWhere = { tenantId, status: { in: ["reserved", "consumed"] }, periodStart: { gte: dayStart, lt: nextPublishRateLimitWindowEnd(now, "day") }, ...(excludedPostIds.size ? { postId: { notIn: [...excludedPostIds] } } : {}) };
+  const reservationRows = await Promise.all([
+    limits.hourly > 0 ? client.tenantPublishQuotaReservation.findMany({ where: { ...reservationWhere, periodType: "hourly", periodStart: hourStart }, select: { postId: true, periodType: true, periodStart: true, status: true } }) : [],
+    limits.daily > 0 ? client.tenantPublishQuotaReservation.findMany({ where: { ...reservationWhere, periodType: "daily", periodStart: dayStart }, select: { postId: true, periodType: true, periodStart: true, status: true } }) : [],
+  ]);
+  const [hourLogs, dayLogs, hourReservations, dayReservations] = await Promise.all([
+    limits.hourly > 0 ? listTenantSuccessfulPublishPostIds(client, tenantId, hourStart, nextPublishRateLimitWindowEnd(now, "hour")) : [],
+    limits.daily > 0 ? listTenantSuccessfulPublishPostIds(client, tenantId, dayStart, nextPublishRateLimitWindowEnd(now, "day")) : [],
+    reservationRows[0], reservationRows[1],
+  ]);
+  const excluded = [...excludedPostIds];
+  const hourlyCount = countDistinctQuotaManuscripts(hourLogs, hourReservations, "hourly", hourStart, excluded);
+  const dailyCount = countDistinctQuotaManuscripts(dayLogs, dayReservations, "daily", dayStart, excluded);
+  if (limits.hourly > 0 && hourlyCount >= limits.hourly) return nextPublishRateLimitWindowEnd(now, "hour");
+  if (limits.daily > 0 && dailyCount >= limits.daily) return nextPublishRateLimitWindowEnd(now, "day");
+  return null;
+}
+
 export async function resolveNextPublishRunAt(options: {
   tenantId: string;
   botAccountId: string;
@@ -1214,14 +1471,15 @@ type SchedulePublishAttemptOptions = {
   intervalSeconds?: number | null;
   excludeAttemptId?: string;
   resetAttempt?: boolean;
+  quotaAt?: Date | null;
 };
 
-async function schedulePublishAttemptInTransaction(
+export async function schedulePublishAttemptInTransaction(
   tx: Prisma.TransactionClient,
   options: SchedulePublishAttemptOptions,
 ) {
   await lockPublishSchedule(tx, options.tenantId, options.botAccountId);
-  const nextRunAt = await resolveNextPublishRunAt(
+  const resolvedRunAt = await resolveNextPublishRunAt(
     {
       tenantId: options.tenantId,
       botAccountId: options.botAccountId,
@@ -1230,6 +1488,7 @@ async function schedulePublishAttemptInTransaction(
     },
     tx,
   );
+  const nextRunAt = options.quotaAt && options.quotaAt > resolvedRunAt ? options.quotaAt : resolvedRunAt;
   const whereUnique = options.batchId
     ? { batchId_publishTargetId: { batchId: options.batchId, publishTargetId: options.publishTargetId } }
     : { postId_publishTargetId: { postId: options.postId, publishTargetId: options.publishTargetId } };
@@ -1254,11 +1513,147 @@ async function schedulePublishAttemptInTransaction(
     },
   });
 
+  // 重试/重新发布时清空旧线程指标的新鲜度检查点，让新说说发布成功后立即可被刷新任务领取；
+  // 旧快照内容保持不变，发布成功前的 tid/状态不匹配会让读取侧忽略它。
+  await tx.qZonePostMetric.updateMany({
+    where: { publishAttemptId: attempt.id },
+    data: { checkedAt: null },
+  });
+
   return { attempt, nextRunAt };
 }
 
 export async function schedulePublishAttempt(options: SchedulePublishAttemptOptions) {
-  return prisma.$transaction((tx) => schedulePublishAttemptInTransaction(tx, options));
+  // campux:publish 建议锁可能被 fanout 事务（最长 30s）持有，默认 5s 超时会直接过期。
+  return prisma.$transaction((tx) => schedulePublishAttemptInTransaction(tx, options), {
+    maxWait: 15_000,
+    timeout: 60_000,
+  });
+}
+
+export async function lockPublishQuota(tx: Prisma.TransactionClient, tenantId: string) {
+  if (supportsAdvisoryLock) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`campux:publish-quota:${tenantId}`})::bigint)`;
+    return;
+  }
+  // SQLite has no advisory transaction locks. A no-op UPDATE takes the database
+  // write lock before reading quota state, serializing allocators across workers.
+  await tx.$executeRaw`UPDATE "Tenant" SET "updatedAt" = "updatedAt" WHERE "id" = ${tenantId}`;
+}
+
+export async function reserveTenantPublishQuota(tx: Prisma.TransactionClient, tenantId: string, postIds: string[], now = new Date()): Promise<Date[]> {
+  await lockPublishQuota(tx, tenantId);
+  const limits = await readTenantPublishRateLimits(tx, tenantId);
+  const hourStart = publishRateLimitWindowStart(now, "hour");
+  const dayStart = publishRateLimitWindowStart(now, "day");
+  const [hourLogIds, dayLogIds] = await Promise.all([
+    limits.hourly > 0 ? listTenantSuccessfulPublishPostIds(tx, tenantId, hourStart, nextPublishRateLimitWindowEnd(now, "hour")) : [],
+    limits.daily > 0 ? listTenantSuccessfulPublishPostIds(tx, tenantId, dayStart, nextPublishRateLimitWindowEnd(now, "day")) : [],
+  ]);
+  const reservations = await tx.tenantPublishQuotaReservation.findMany({ where: { tenantId, status: { in: ["reserved", "consumed"] }, periodStart: { gte: dayStart, lt: nextPublishRateLimitWindowEnd(now, "day") } }, select: { postId: true, periodType: true, periodStart: true, status: true } });
+  const allocationPostIds = [...new Set(postIds)];
+  const allocations: Date[] = [];
+  for (const postId of allocationPostIds) {
+    const excludedAllocationPostIds = new Set<string>();
+    const existing = reservations.filter((row) => row.postId === postId && row.status === "reserved");
+    const currentHourStart = publishRateLimitWindowStart(now, "hour");
+    const currentDayStart = publishRateLimitWindowStart(now, "day");
+    const dayRow = existing.find((row) => row.periodType === "daily" && row.periodStart.getTime() === currentDayStart.getTime());
+    const hourRow = existing.find((row) => row.periodType === "hourly" && row.periodStart.getTime() === currentHourStart.getTime());
+    if ((!limits.daily || dayRow) && (!limits.hourly || hourRow) && (limits.daily || limits.hourly)) {
+      allocations.push(new Date(Math.max(dayRow?.periodStart.getTime() ?? 0, hourRow?.periodStart.getTime() ?? 0)));
+      continue;
+    }
+    // Do not let yesterday's/different-hour reservation masquerade as a current slot.
+    // Retire stale active rows before allocating replacements for the current window.
+    const staleStarts = existing.filter((row) =>
+      (row.periodType === "daily" && row.periodStart.getTime() !== currentDayStart.getTime())
+      || (row.periodType === "hourly" && row.periodStart.getTime() !== currentHourStart.getTime()));
+    for (const stale of staleStarts) {
+      await tx.tenantPublishQuotaReservation.updateMany({
+        where: { tenantId, postId, periodType: stale.periodType, periodStart: stale.periodStart, status: "reserved" },
+        data: { status: "released" },
+      });
+      stale.status = "released";
+    }
+    let cursor = new Date(now);
+    // Bound allocator work even if metadata or window math is corrupt. At most
+    // one year's worth of hourly windows are considered before failing closed.
+    let windowsScanned = 0;
+    while (windowsScanned < 24 * 366) {
+      windowsScanned += 1;
+      const hs = publishRateLimitWindowStart(cursor, "hour");
+      const ds = publishRateLimitWindowStart(cursor, "day");
+      const he = nextPublishRateLimitWindowEnd(cursor, "hour");
+      const de = nextPublishRateLimitWindowEnd(cursor, "day");
+      const [hourLogIds, dayLogIds] = await Promise.all([
+        limits.hourly ? listTenantSuccessfulPublishPostIds(tx, tenantId, hs, he) : [],
+        limits.daily ? listTenantSuccessfulPublishPostIds(tx, tenantId, ds, de) : [],
+      ]);
+      const hc = countDistinctQuotaManuscripts(hourLogIds, reservations, "hourly", hs, [...excludedAllocationPostIds]);
+      const dc = countDistinctQuotaManuscripts(dayLogIds, reservations, "daily", ds, [...excludedAllocationPostIds]);
+      if ((!limits.hourly || hc < limits.hourly) && (!limits.daily || dc < limits.daily)) {
+        const quotaAt = new Date(Math.max(now.getTime(), cursor.getTime()));
+        for (const [type, periodStart] of [["hourly", publishRateLimitWindowStart(quotaAt, "hour")], ["daily", publishRateLimitWindowStart(quotaAt, "day")]] as const) {
+          if ((type === "hourly" && !limits.hourly) || (type === "daily" && !limits.daily)) continue;
+          await tx.tenantPublishQuotaReservation.updateMany({ where: { tenantId, postId, periodType: type, periodStart }, data: { status: "reserved" } });
+          await tx.tenantPublishQuotaReservation.createMany({ data: [{ tenantId, postId, periodType: type, periodStart, status: "reserved" }], skipDuplicates: true });
+          reservations.push({ postId, periodType: type, periodStart, status: "reserved" });
+        }
+        allocations.push(quotaAt);
+        break;
+      }
+      const nextCursorMs = Math.max(
+        limits.hourly && hc >= limits.hourly ? he.getTime() : cursor.getTime(),
+        limits.daily && dc >= limits.daily ? de.getTime() : cursor.getTime(),
+      );
+      if (!Number.isFinite(nextCursorMs) || nextCursorMs <= cursor.getTime()) {
+        throw new Error("Unable to allocate tenant publish quota slot safely");
+      }
+      cursor = new Date(nextCursorMs);
+    }
+    if (windowsScanned >= 24 * 366) {
+      throw new Error("Tenant publish quota slot search exceeded its bounded window");
+    }
+  }
+  return allocations;
+}
+
+export function quotaReservationPostIdsForPublication(input: { batchId: string | null; postId: string }, batchPostIds: string[] = []) {
+  return input.batchId ? [...new Set(batchPostIds.length ? batchPostIds : [input.postId])] : [input.postId];
+}
+
+export function queuedAttemptDeferral(status: string, nextRunAt: Date | null, now: Date) {
+  return status === "queued" && nextRunAt && nextRunAt > now ? nextRunAt : null;
+}
+
+export function shouldReleasePublishQuotaReservation(input: { terminal: boolean; ambiguous: boolean }) {
+  return input.terminal && !input.ambiguous;
+}
+
+export async function quotaReservationPostIdsForAttempt(tx: Prisma.TransactionClient, attempt: { batchId: string | null; postId: string }) {
+  if (!attempt.batchId) return [attempt.postId];
+  const items = await tx.publishBatchItem.findMany({ where: { batchId: attempt.batchId }, select: { postId: true } });
+  return quotaReservationPostIdsForPublication(attempt, items.map((item) => item.postId));
+}
+
+async function consumeTenantPublishQuota(tx: Prisma.TransactionClient, tenantId: string, postIds: string[]) {
+  await tx.tenantPublishQuotaReservation.updateMany({ where: { tenantId, postId: { in: postIds }, status: "reserved" }, data: { status: "consumed" } });
+}
+
+export async function releaseTenantPublishQuota(tx: Prisma.TransactionClient, tenantId: string, postIds: string[]) {
+  await tx.tenantPublishQuotaReservation.updateMany({ where: { tenantId, postId: { in: postIds }, status: "reserved" }, data: { status: "released" } });
+}
+
+async function tryLockPublishQuota(tx: Prisma.TransactionClient, tenantId: string) {
+  if (!supportsAdvisoryLock) {
+    await lockPublishQuota(tx, tenantId);
+    return true;
+  }
+  const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+    SELECT pg_try_advisory_xact_lock(hashtext(${`campux:publish-quota:${tenantId}`})::bigint) AS "locked"
+  `;
+  return rows[0]?.locked === true;
 }
 
 async function lockPublishFanout(tx: Prisma.TransactionClient, tenantId: string, ownerKey: string) {
@@ -1272,6 +1667,15 @@ async function lockPublishSchedule(tx: Prisma.TransactionClient, tenantId: strin
   if (supportsAdvisoryLock) {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`campux:publish:${tenantId}:${botAccountId}`})::bigint)`;
   }
+}
+
+async function tryLockPublishSchedule(tx: Prisma.TransactionClient, tenantId: string, botAccountId: string) {
+  // try a per-bot lock without blocking other tenant workers
+  if (!supportsAdvisoryLock) return true;
+  const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+    SELECT pg_try_advisory_xact_lock(hashtext(${`campux:publish:${tenantId}:${botAccountId}`})::bigint) AS "locked"
+  `;
+  return rows[0]?.locked === true;
 }
 
 export function enqueueAttempt(queue: RuntimeQueue, tenantId: string, attemptId: string, runAt = new Date()) {
@@ -1330,13 +1734,19 @@ export async function resumePublishAttemptsWaitingForCookies(queue: RuntimeQueue
   });
 
   for (const attempt of attempts) {
-    const { attempt: updated, nextRunAt } = await schedulePublishAttempt({
-      tenantId: attempt.tenantId,
-      postId: attempt.postId,
-      publishTargetId: attempt.publishTargetId,
-      botAccountId: attempt.publishTarget.botAccountId,
-      intervalSeconds: attempt.publishTarget.publishDelaySeconds,
-      excludeAttemptId: attempt.id,
+    const { attempt: updated, nextRunAt } = await prisma.$transaction(async (tx) => {
+      await lockPublishQuota(tx, attempt.tenantId);
+      const quotaPostIds = await quotaReservationPostIdsForAttempt(tx, attempt);
+      const quotaAt = (await reserveTenantPublishQuota(tx, attempt.tenantId, quotaPostIds)).reduce<Date | null>((latest, slot) => slot && (!latest || slot > latest) ? slot : latest, null);
+      return schedulePublishAttemptInTransaction(tx, {
+        tenantId: attempt.tenantId,
+        postId: attempt.postId,
+        publishTargetId: attempt.publishTargetId,
+        botAccountId: attempt.publishTarget.botAccountId,
+        intervalSeconds: attempt.publishTarget.publishDelaySeconds,
+        excludeAttemptId: attempt.id,
+        quotaAt: quotaAt ?? null,
+      });
     });
     await prisma.postLog.create({
       data: {
@@ -1386,6 +1796,8 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
     where: { id: attemptId },
     select: {
       tenantId: true,
+      postId: true,
+      batchId: true,
       post: { select: { tenant: { select: { status: true } } } },
       publishTarget: {
         select: {
@@ -1404,60 +1816,143 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
     return;
   }
 
+  // 运营模式守卫：墙已切到无 Bot 模式（operate_mode=manual）后，队列里残留的自动发布任务
+  // 不能再发出去，否则管理员会在不知情的情况下和手动发布重复发说说。这里把它们标成 skipped，
+  // 稿件退回「待发布」交给管理员处理。
+  if ((await readTenantOperateMode(prisma, dispatchTarget.tenantId)) === "manual") {
+    const halted = await haltAttemptForManualMode(logger, attemptId, dispatchTarget.tenantId, dispatchTarget.postId, dispatchTarget.batchId);
+    if (!halted) {
+      // 作废事务失败时重新入队，避免当前 job 直接丢失、attempt 永远停在 queued。
+      queue.rescheduleCurrent(job, new Date(Date.now() + 60_000));
+    }
+    return;
+  }
+
   const now = new Date();
-  const claimResult = await prisma.$transaction(async (tx) => {
-    await lockPublishSchedule(tx, dispatchTarget.tenantId, dispatchTarget.publishTarget.botAccountId);
-    const botAccount = await tx.botAccount.findUnique({
-      where: { id: dispatchTarget.publishTarget.botAccountId },
-      select: { lastPublishStartedAt: true },
-    });
-    const earliestDispatchAt = resolveEarliestPublishDispatchAt({
-      now,
-      intervalSeconds: dispatchTarget.publishTarget.publishDelaySeconds,
-      latestActivityAt: botAccount?.lastPublishStartedAt ?? null,
-    });
-    const claimWhere: Prisma.PublishAttemptWhereInput = {
-      id: attemptId,
-      OR: [
-        {
-          status: "queued",
-          OR: [
-            { nextRunAt: null },
-            { nextRunAt: { lte: now } },
-          ],
-        },
-        {
-          status: "failed",
-          nextRunAt: { lte: now },
-        },
-      ],
-    };
-
-    if (earliestDispatchAt.getTime() > now.getTime()) {
-      const deferred = await tx.publishAttempt.updateMany({
-        where: claimWhere,
-        data: { nextRunAt: earliestDispatchAt },
+  let claimResult:
+    | { lockBusy: true }
+    | { lockBusy: false; claimed: boolean; deferredUntil: Date | null };
+  try {
+    claimResult = await prisma.$transaction(async (tx) => {
+      if (!await tryLockPublishQuota(tx, dispatchTarget.tenantId)) {
+        return { lockBusy: true } as const;
+      }
+      if (!await tryLockPublishSchedule(tx, dispatchTarget.tenantId, dispatchTarget.publishTarget.botAccountId)) {
+        return { lockBusy: true } as const;
+      }
+      const latestAttempt = await tx.publishAttempt.findUnique({
+        where: { id: attemptId },
+        select: { status: true, nextRunAt: true },
       });
-      return { claimed: false, deferredUntil: deferred.count > 0 ? earliestDispatchAt : null };
-    }
-
-    const claimed = await tx.publishAttempt.updateMany({
-      where: claimWhere,
-      data: {
-        status: "running",
-        lastError: null,
-        verbose: JsonNull,
-        nextRunAt: null,
-      },
-    });
-    if (claimed.count > 0) {
-      await tx.botAccount.update({
+      if (!latestAttempt || (latestAttempt.status !== "queued" && latestAttempt.status !== "failed")) {
+        return { lockBusy: false as const, claimed: false, deferredUntil: null };
+      }
+      // The queue job may arrive before a persisted quota/interval slot; retain it at that durable time.
+      if (queuedAttemptDeferral(latestAttempt.status, latestAttempt.nextRunAt, now)) {
+        return { lockBusy: false as const, claimed: false, deferredUntil: queuedAttemptDeferral(latestAttempt.status, latestAttempt.nextRunAt, now) };
+      }
+      const limits = await readTenantPublishRateLimits(tx, dispatchTarget.tenantId);
+      const assignedReservations = await tx.tenantPublishQuotaReservation.findMany({
+        where: { tenantId: dispatchTarget.tenantId, postId: { in: dispatchTarget.batchId
+          ? [...new Set([dispatchTarget.postId, ...(await tx.publishBatchItem.findMany({ where: { batchId: dispatchTarget.batchId }, select: { postId: true } })).map((item) => item.postId)])]
+          : [dispatchTarget.postId] }, status: "reserved" },
+        select: { periodType: true, periodStart: true, status: true },
+      });
+      const assignedAt = assignedQuotaAt(assignedReservations, limits, now);
+      if (assignedAt && assignedAt > now) {
+        const existing = await tx.publishAttempt.findUnique({ where: { id: attemptId }, select: { nextRunAt: true } });
+        const deferredUntil = existing?.nextRunAt && existing.nextRunAt > assignedAt ? existing.nextRunAt : assignedAt;
+        const deferred = await tx.publishAttempt.updateMany({
+          where: { id: attemptId, status: { in: ["queued", "failed"] } },
+          data: { status: "queued", nextRunAt: deferredUntil, lastError: null },
+        });
+        return { lockBusy: false as const, claimed: false, deferredUntil: deferred.count > 0 ? deferredUntil : null };
+      }
+      const quotaDeferredUntil = await resolveTenantPublishQuotaDeferral(
+        dispatchTarget.tenantId,
+        now,
+        tx,
+        undefined,
+        dispatchTarget.batchId
+          ? [...new Set([dispatchTarget.postId, ...(await tx.publishBatchItem.findMany({ where: { batchId: dispatchTarget.batchId }, select: { postId: true } })).map((item) => item.postId)])]
+          : [dispatchTarget.postId],
+      );
+      if (quotaDeferredUntil) {
+        const deferred = await tx.publishAttempt.updateMany({
+          where: { id: attemptId, status: { in: ["queued", "failed"] } },
+          data: { status: "queued", nextRunAt: quotaDeferredUntil, lastError: null },
+        });
+        return { lockBusy: false as const, claimed: false, deferredUntil: deferred.count > 0 ? quotaDeferredUntil : null };
+      }
+      const botAccount = await tx.botAccount.findUnique({
         where: { id: dispatchTarget.publishTarget.botAccountId },
-        data: { lastPublishStartedAt: now },
+        select: { lastPublishStartedAt: true },
       });
-    }
-    return { claimed: claimed.count > 0, deferredUntil: null };
-  });
+      const earliestDispatchAt = resolveEarliestPublishDispatchAt({
+        now,
+        intervalSeconds: dispatchTarget.publishTarget.publishDelaySeconds,
+        latestActivityAt: botAccount?.lastPublishStartedAt ?? null,
+      });
+      const claimWhere: Prisma.PublishAttemptWhereInput = {
+        id: attemptId,
+        OR: [
+          {
+            status: "queued",
+            OR: [
+              { nextRunAt: null },
+              { nextRunAt: { lte: now } },
+            ],
+          },
+          {
+            status: "failed",
+            nextRunAt: { lte: now },
+          },
+        ],
+      };
+
+      if (earliestDispatchAt.getTime() > now.getTime()) {
+        const deferred = await tx.publishAttempt.updateMany({
+          where: claimWhere,
+          data: { nextRunAt: earliestDispatchAt },
+        });
+        return { lockBusy: false as const, claimed: false, deferredUntil: deferred.count > 0 ? earliestDispatchAt : null };
+      }
+
+      const claimed = await tx.publishAttempt.updateMany({
+        where: claimWhere,
+        data: {
+          status: "running",
+          lastError: null,
+          verbose: JsonNull,
+          nextRunAt: null,
+        },
+      });
+      if (claimed.count > 0) {
+        await tx.botAccount.update({
+          where: { id: dispatchTarget.publishTarget.botAccountId },
+          data: { lastPublishStartedAt: now },
+        });
+      }
+      return { lockBusy: false as const, claimed: claimed.count > 0, deferredUntil: null };
+    }, { maxWait: 15_000, timeout: 60_000 });
+  } catch (error) {
+    // 认领失败（数据库不可用、事务过期等）时任务不能被队列丢弃，否则发布尝试
+    // 会停留在 queued 状态且没有任何任务处理它；推迟后整体重走认领流程。
+    queue.rescheduleCurrent(job, new Date(Date.now() + 60_000));
+    logger.warn({ error, attemptId }, "publish attempt claim failed; job rescheduled");
+    return;
+  }
+  if (!claimResult.lockBusy && claimResult.deferredUntil) {
+    queue.rescheduleCurrent(job, claimResult.deferredUntil);
+    logger.info({ attemptId, nextRunAt: claimResult.deferredUntil }, "publish attempt deferred by tenant hourly/daily rate limit");
+    return;
+  }
+  if (claimResult.lockBusy) {
+    // 计划锁正被 fanout 等长事务持有：推迟认领，避免事务内阻塞等待拖住整个队列。
+    queue.rescheduleCurrent(job, new Date(Date.now() + 5_000));
+    logger.info({ attemptId, tenantId: dispatchTarget.tenantId }, "publish attempt claim deferred: schedule lock busy");
+    return;
+  }
   if (claimResult.deferredUntil) {
     queue.rescheduleCurrent(job, claimResult.deferredUntil);
     logger.info({ attemptId, nextRunAt: claimResult.deferredUntil }, "publish attempt deferred to enforce per-bot interval");
@@ -1569,13 +2064,16 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
   }
 
   try {
-    if (attempt.publishTarget.botAccount.platform === "official_qq") {
+    const forumBot = attempt.publishTarget.botAccount;
+    if (isQqForumPlatform(forumBot.platform)) {
+      // 个人授权由服务端下载图片，旧版官方机器人由 QQ 远端读取公网图片地址。
+      const mediaOrigin = forumBot.platform === "personal_qq" ? config.internalWebOrigin : config.webOrigin;
       const postsToPublish = attempt.batch
         ? attempt.batch.items.map((item) => item.post)
         : [attempt.post];
-      const qzoneLinkBotAccountId = getOfficialQqForumQZoneLinkBotAccountId(attempt.publishTarget.botAccount.publishTextTemplate);
-      const qzonePublication = shouldAppendOfficialQqForumQZoneLink(attempt.publishTarget.botAccount.publishTextTemplate)
-        ? await resolveQZonePublicationForOfficialForum({
+      const qzoneLinkBotAccountId = getQqForumQZoneLinkBotAccountId(attempt.publishTarget.botAccount.publishTextTemplate);
+      const qzonePublication = shouldAppendQqForumQZoneLink(attempt.publishTarget.botAccount.publishTextTemplate)
+        ? await resolveQZonePublicationForQqForum({
           postId: attempt.postId,
           batchId: attempt.batchId,
           botAccountId: qzoneLinkBotAccountId,
@@ -1591,7 +2089,7 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
           },
         });
         enqueueAttempt(queue, attempt.tenantId, attempt.id, nextRunAt);
-        logger.info({ attemptId: attempt.id, nextRunAt }, "official QQ forum publication waiting for QZone tid");
+        logger.info({ attemptId: attempt.id, nextRunAt }, "QQ forum publication waiting for QZone tid");
         return;
       }
 
@@ -1612,15 +2110,24 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
       const forumImageUrls: string[] = [];
       const storage = getStorageDriver(config);
       await storage.ensureReady();
+      // 配置了 LLM 且开启开关时，给每条稿件追加一句极短总结（≤16 字）。失败静默跳过，不阻塞发布。
+      const summaryEnabled = await readTenantPublishLlmSummaryEnabled(prisma, attempt.tenantId);
+      const colorSelection = await readPublishColorSelection(attempt.tenantId);
       for (const target of postsToPublish) {
         const authorQq = target.author.qqUin.toString();
         forumTitles.push({ postId: target.displayId, anonymous: target.anonymous, authorQq });
-        forumBodyParts.push(renderOfficialQqForumCaption(attempt.publishTarget.botAccount.publishTextTemplate, {
+        // 同一稿件发往多个墙时复用同一份提要：首个 attempt 生成并落库，其余墙直接读，
+        // 避免 LLM temperature 造成各墙文字分叉，也省去重复调用。
+        const summary = summaryEnabled
+          ? await ensurePostPublishSummary(attempt.tenantId, target.id, target.text, target.publishSummary, logger)
+          : null;
+        forumBodyParts.push(renderQqForumCaption(attempt.publishTarget.botAccount.publishTextTemplate, {
           postId: target.displayId,
           text: target.text,
           anonymous: target.anonymous,
           authorQq,
           omitFixedText: isForumBatch,
+          summary,
         }));
 
         const avatarFilename = target.anonymous
@@ -1640,6 +2147,8 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
           anonymousAvatar: anonymousAvatar ?? undefined,
           bgColor: (target as { bgColor?: string | null }).bgColor ?? null,
           textColor: (target as { textColor?: string | null }).textColor ?? null,
+          bgColorPresets: colorSelection.backgroundColors,
+          textColorPresets: colorSelection.textColors,
           font: (target as { font?: string | null }).font ?? null,
           tags: serializeAssignedPostTags((target as { tagAssignments?: Parameters<typeof serializeAssignedPostTags>[0] }).tagAssignments).map((tag) => ({
             name: tag.name,
@@ -1658,9 +2167,9 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
         if (!storedCard.active) {
           return;
         }
-        forumImageUrls.push(buildPublicForumMediaUrl(config, cardKey));
+        forumImageUrls.push(buildPublicForumMediaUrl(config, cardKey, Date.now(), mediaOrigin));
         for (const attachment of await readPostImageKeys(config, attempt.tenantId, target.attachments)) {
-          forumImageUrls.push(buildPublicForumMediaUrl(config, attachment));
+          forumImageUrls.push(buildPublicForumMediaUrl(config, attachment, Date.now(), mediaOrigin));
         }
       }
       const forumCaption = forumBodyParts.filter(Boolean).join("\n\n---\n\n").trim();
@@ -1677,37 +2186,51 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
         attempt.tenantId,
         logger,
         async (transaction) => {
-          const result = await createOfficialQqForumThread(
-          {
-            id: attempt.publishTarget.botAccount.id,
-            officialAppId: attempt.publishTarget.botAccount.officialAppId,
-            officialAppSecret: attempt.publishTarget.botAccount.officialAppSecret,
-          },
-          attempt.publishTarget.botAccount.reviewGroupId ?? "",
-          {
-            title: renderOfficialQqForumThreadTitle(forumTitles),
+          // 同 QZone 分支：对外发帖前在租约内再确认一次运营模式。
+          if ((await readTenantOperateMode(transaction, attempt.tenantId)) === "manual") {
+            await transaction.publishAttempt.updateMany({
+              where: { id: attempt.id, status: "running" },
+              data: { status: "skipped", lastError: manualModeHaltSkipReason, nextRunAt: null },
+            });
+            // 与作废 attempt 同事务收尾，避免第二步失败后稿件永远停在“发布中”。
+            await finalizeManualModeHalt(transaction, {
+              attemptId: attempt.id,
+              tenantId: attempt.tenantId,
+              postId: attempt.postId,
+              batchId: attempt.batchId,
+            });
+            return null;
+          }
+          const channelId = forumBot.reviewGroupId ?? "";
+          const thread = {
+            title: renderQqForumThreadTitle(forumTitles),
             content: forumContent,
             imageUrls: forumImageUrls,
-            matchDisplayIds: forumTitles.map((item) => item.postId),
-          },
-          );
+          };
+          const result = forumBot.platform === "official_qq"
+            ? await createOfficialQqForumThread(forumBot, channelId, {
+                ...thread,
+                matchDisplayIds: forumTitles.map((item) => item.postId),
+              })
+            : await createPersonalQqForumThread(config, forumBot, channelId, thread);
           await transaction.publishAttempt.update({
             where: { id: attempt.id },
             data: {
               status: "succeeded",
               externalId: result.externalId,
-              qzoneTid: result.threadId,
+              qzoneTid: "threadId" in result ? result.threadId : result.feedId,
               verbose: toInputJson(result.verbose),
               lastError: null,
               nextRunAt: null,
             },
           });
+          await consumeTenantPublishQuota(transaction, attempt.tenantId, await quotaReservationPostIdsForAttempt(transaction, attempt));
           for (const target of postsToPublish) {
             await transaction.postLog.create({
               data: {
                 tenantId: attempt.tenantId,
                 postId: target.id,
-                newStatus: "publishing",
+                newStatus: "published",
                 comment: `${attempt.publishTarget.displayName} QQ 频道帖子发表成功：${result.externalId}`,
               },
             });
@@ -1719,6 +2242,12 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
         return;
       }
       const result = publication.value;
+      if (result === null) {
+        // 租约内复查发现已切到无 Bot 模式：本次不发布，也不通知成功；
+        // 稿件已在同一事务里退回待发布。
+        logger.info(attemptLogContext, "QQ forum publish halted inside lease: tenant switched to manual mode");
+        return;
+      }
 
       for (const target of postsToPublish) {
         await notifier?.notifyPublishSucceeded(target.id, attempt.publishTargetId, result.externalId).catch((error) => {
@@ -1734,6 +2263,7 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
       attemptId: attempt.id,
       tenantId: attempt.tenantId,
       postId: attempt.postId,
+      batchId: attempt.batchId,
       publishTargetId: attempt.publishTargetId,
       publishTargetName: attempt.publishTarget.displayName,
       botAccountId: attempt.publishTarget.botAccountId,
@@ -1770,6 +2300,7 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
     const isBatch = Boolean(attempt.batch);
     // 配置了 LLM 且开启开关时，给每条稿件文字追加一句极短总结（≤16 字）。失败静默跳过，不阻塞发布。
     const summaryEnabled = await readTenantPublishLlmSummaryEnabled(prisma, attempt.tenantId);
+    const colorSelection = await readPublishColorSelection(attempt.tenantId);
     for (const target of postsToPublish) {
       // 同一稿件发往多个墙时复用同一份提要：首个 attempt 生成并落库，其余墙直接读，
       // 避免 LLM temperature 造成各墙文字分叉，也省去重复调用。
@@ -1794,6 +2325,8 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
         anonymousAvatar: anonymousAvatar ?? undefined,
         bgColor: (target as { bgColor?: string | null }).bgColor ?? null,
         textColor: (target as { textColor?: string | null }).textColor ?? null,
+        bgColorPresets: colorSelection.backgroundColors,
+        textColorPresets: colorSelection.textColors,
         font: (target as { font?: string | null }).font ?? null,
         tags: serializeAssignedPostTags((target as { tagAssignments?: Parameters<typeof serializeAssignedPostTags>[0] }).tagAssignments).map((tag) => ({
           name: tag.name,
@@ -1831,6 +2364,22 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
       attempt.tenantId,
       logger,
       async (transaction) => {
+        // 渲染 / 取图 / 拼配文可能耗时很久，期间运营者可能已切到无 Bot 模式。
+        // 这里在真正对外发帖前、且已持有租约的情况下再确认一次，避免"已经停了却还在发"。
+        if ((await readTenantOperateMode(transaction, attempt.tenantId)) === "manual") {
+          await transaction.publishAttempt.updateMany({
+            where: { id: attempt.id, status: "running" },
+            data: { status: "skipped", lastError: manualModeHaltSkipReason, nextRunAt: null },
+          });
+          // 与作废 attempt 同事务收尾，避免第二步失败后稿件永远停在“发布中”。
+          await finalizeManualModeHalt(transaction, {
+            attemptId: attempt.id,
+            tenantId: attempt.tenantId,
+            postId: attempt.postId,
+            batchId: attempt.batchId,
+          });
+          return null;
+        }
         const result = await publishToQZone({
           tenantId: attempt.tenantId,
           postId: attempt.postId,
@@ -1852,12 +2401,13 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
             nextRunAt: null,
           },
         });
+        await consumeTenantPublishQuota(transaction, attempt.tenantId, await quotaReservationPostIdsForAttempt(transaction, attempt));
         for (const target of postsToPublish) {
           await transaction.postLog.create({
             data: {
               tenantId: attempt.tenantId,
               postId: target.id,
-              newStatus: "publishing",
+              newStatus: "published",
               comment: `${attempt.publishTarget.displayName} 发布成功：${result.externalId}`,
             },
           });
@@ -1869,6 +2419,12 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
       return;
     }
     const result = publication.value;
+    if (result === null) {
+      // 租约内复查发现已切到无 Bot 模式：本次不发布，也不通知成功；
+      // 稿件已在同一事务里退回待发布。
+      logger.info(attemptLogContext, "publish attempt halted inside lease: tenant switched to manual mode");
+      return;
+    }
 
     for (const target of postsToPublish) {
       await notifier?.notifyPublishSucceeded(target.id, attempt.publishTargetId, result.externalId).catch((error) => {
@@ -1890,7 +2446,8 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
       : caught && typeof caught === "object" && "verbose" in caught
         ? caught as QZonePublishError
         : null;
-    const ambiguousPublishOutcome = caught instanceof OfficialQqPublishOutcomeUnknownError
+    const ambiguousPublishOutcome = caught instanceof PersonalQqPublishOutcomeUnknownError
+      || caught instanceof OfficialQqPublishOutcomeUnknownError
       || isAmbiguousQZonePublishTimeout(qzoneError?.verbose.http ?? []);
     const nonRetryableClientError = caught instanceof BotWorkflowError && caught.statusCode < 500;
     const operatorMessage = ambiguousPublishOutcome
@@ -1910,7 +2467,7 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
     );
     const previousVerbose = qzoneError?.verbose ?? null;
     const verbose = qzoneError ? toInputJson(qzoneError.verbose) : JsonNull;
-    const needsLogin = isQZoneLoginRequiredError(rawErrorMessage);
+    let needsLogin = isQZoneLoginRequiredError(rawErrorMessage);
     let qzoneHealthReported = false;
     if (needsLogin && attempt.publishTarget.qzoneRefreshMode === "protocol" && notifier?.refreshQZoneCookiesByProtocol && currentAttempt.attempt < maxPublishAttempts) {
       try {
@@ -1948,7 +2505,12 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
           },
         });
         enqueueAttempt(queue, attempt.tenantId, attempt.id, nextRunAt);
-        await notifier.notifyPublishFailed(attempt.postId, attempt.publishTargetId, `QZone cookies 已通过协议自动刷新，将自动重试发布。原始错误：${message}`, { nextRunAt }).catch((error) => {
+        // 这里是“已自动刷新、稍后重试”，不是终态失败：用重试通知而不是失败通知，
+        // 否则群里会先看到“后台一切正常”，紧接着又看到“稿件发表失败”。
+        const retryNotification = notifier.notifyPublishRetryScheduled
+          ? notifier.notifyPublishRetryScheduled(attempt.postId, attempt.publishTargetId, message, { nextRunAt })
+          : notifier.notifyPublishFailed(attempt.postId, attempt.publishTargetId, `QZone cookies 已通过协议自动刷新，将自动重试发布。原始错误：${message}`, { nextRunAt });
+        await retryNotification.catch((error) => {
           logger.warn({ error, postId: attempt.postId, publishTargetId: attempt.publishTargetId }, "failed to notify publish auto refresh retry");
         });
         await refreshAttemptPostStatusesAndNotify(attempt, notifier);
@@ -1964,6 +2526,14 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
             autoRefreshError: refreshError.message,
           });
           qzoneHealthReported = true;
+        } else if (isQZoneProtocolAutoRefreshTransientError(refreshError)) {
+          // OneBot 连接瞬时不可用（如 NapCat 重连窗口）：bot 实际仍在线，不发失效通知；
+          // 按普通失败走自动重试，连接恢复后重试即可成功
+          logger.info(
+            { botAccountId: attempt.publishTarget.botAccountId, postId: attempt.postId, publishTargetId: attempt.publishTargetId, error: refreshError.message },
+            "qzone cookies protocol auto refresh skipped after publish login error: onebot connection transiently unavailable",
+          );
+          needsLogin = false;
         } else {
           const refreshMessage = refreshError instanceof Error ? refreshError.message : "协议自动刷新失败";
           await reportQZoneHealth(notifier, attempt.publishTarget.botAccountId, "invalid", message, {
@@ -2006,6 +2576,12 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
       },
     });
 
+    if (!nextRunAt && shouldReleasePublishQuotaReservation({ terminal: true, ambiguous: ambiguousPublishOutcome || needsLogin })) {
+      await prisma.$transaction(async (transaction) => {
+        await lockPublishQuota(transaction, attempt.tenantId);
+        await releaseTenantPublishQuota(transaction, attempt.tenantId, await quotaReservationPostIdsForAttempt(transaction, attempt));
+      });
+    }
     await prisma.postLog.create({
       data: {
         tenantId: attempt.tenantId,
@@ -2032,6 +2608,7 @@ async function resolveCookiesForPublish({
   attemptId,
   tenantId,
   postId,
+  batchId,
   publishTargetId,
   publishTargetName,
   botAccountId,
@@ -2044,6 +2621,7 @@ async function resolveCookiesForPublish({
   attemptId: string;
   tenantId: string;
   postId: string;
+  batchId: string | null;
   publishTargetId: string;
   publishTargetName: string;
   botAccountId: string;
@@ -2054,42 +2632,76 @@ async function resolveCookiesForPublish({
     cookies: Prisma.JsonValue;
     healthStatus: string;
     healthMessage: string | null;
+    refreshedAt: Date;
   } | null;
   logger: FastifyBaseLogger;
   notifier: PublishingNotifier | undefined;
 }) {
   const checkedSession = await ensureSessionChecked(session, notifier);
   const checkedCookies = getAvailableCookies(checkedSession);
-  if (checkedCookies) {
+  // 心跳依赖的访客接口会把“图片上传已失效”的 cookies 仍判为可用。发布前若 cookies
+  // 距上次刷新过久，主动刷新一次，避免长时间不发稿后第一单必然踩到上传 -100。
+  const shouldRefreshStaleCookies = Boolean(
+    checkedCookies
+    && qzoneRefreshMode === "protocol"
+    && notifier?.refreshQZoneCookiesByProtocol
+    && shouldRefreshQZoneCookiesBeforePublish(checkedSession),
+  );
+  if (checkedCookies && !shouldRefreshStaleCookies) {
     return checkedCookies;
   }
 
   let autoRefreshError: string | null = null;
   if (qzoneRefreshMode === "protocol" && notifier?.refreshQZoneCookiesByProtocol) {
     try {
-      await notifier.refreshQZoneCookiesByProtocol(botAccountId, "publish_preflight_invalid");
+      await notifier.refreshQZoneCookiesByProtocol(
+        botAccountId,
+        shouldRefreshStaleCookies ? "publish_preflight_stale" : "publish_preflight_invalid",
+      );
       const refreshedSession = await findLatestQZoneSession(botAccountId, notifier);
       const refreshedCookies = getAvailableCookies(refreshedSession);
       if (refreshedCookies) {
         return refreshedCookies;
+      }
+      if (checkedCookies) {
+        // 主动刷新拿到的 cookies 没通过检测，但旧 cookies 仍被判定可用：继续用它发布，
+        // 不要把本来可发的任务挂起；真实失效会在发布结果里再暴露一次。
+        logger.warn({ botAccountId, postId, publishTargetId }, "qzone cookies refresh produced unusable session before publish; falling back to existing available cookies");
+        return checkedCookies;
       }
       autoRefreshError = refreshedSession?.healthMessage ? `协议自动刷新后 cookies 仍不可用：${refreshedSession.healthMessage}` : "协议自动刷新后没有拿到可用 cookies";
     } catch (error) {
       if (isQZoneProtocolAutoRefreshCooldownError(error)) {
         autoRefreshError = error.message;
         logger.debug({ botAccountId, postId, publishTargetId, remainingMs: error.remainingMs }, "qzone cookies protocol auto refresh skipped during cooldown before publish");
-        await reportQZoneHealth(notifier, botAccountId, "invalid", checkedSession?.healthMessage ?? "QZone cookies 不可用", {
-          source: "publish_preflight_invalid",
-          autoRefreshError,
-        });
+        if (!checkedCookies) {
+          await reportQZoneHealth(notifier, botAccountId, "invalid", checkedSession?.healthMessage ?? "QZone cookies 不可用", {
+            source: "publish_preflight_invalid",
+            autoRefreshError,
+          });
+        }
+      } else if (isQZoneProtocolAutoRefreshTransientError(error)) {
+        // OneBot 连接瞬时不可用（如 NapCat 重连窗口）：bot 实际仍在线，不发失效通知、不写入误导性的
+        // 刷新失败信息；attempt 保持等待 cookies，心跳恢复连接并成功刷新后会自动 resume 续发
+        // （此时 cookies 已明确失效，不强行重试，避免烧尝试次数并触发 QZone 风控）。
+        logger.info({ botAccountId, postId, publishTargetId, error: error instanceof Error ? error.message : String(error) }, "qzone cookies protocol auto refresh skipped before publish: onebot connection transiently unavailable");
       } else {
         autoRefreshError = error instanceof Error ? error.message : "协议自动刷新失败";
-        await reportQZoneHealth(notifier, botAccountId, "invalid", checkedSession?.healthMessage ?? "QZone cookies 不可用", {
-          source: "publish_preflight_invalid",
-          autoRefreshError,
-        }).catch((notifyError) => {
-          logger.warn({ error: notifyError, botAccountId }, "failed to notify qzone cookies auto refresh failure before publish");
-        });
+        // 只有“确实没有可用 cookies、发布被阻断”才发失效告警；
+        // 预防性刷新失败但旧 cookies 仍可用时，最多记日志，不制造告警。
+        if (!checkedCookies) {
+          await reportQZoneHealth(notifier, botAccountId, "invalid", checkedSession?.healthMessage ?? "QZone cookies 不可用", {
+            source: "publish_preflight_invalid",
+            autoRefreshError,
+          }).catch((notifyError) => {
+            logger.warn({ error: notifyError, botAccountId }, "failed to notify qzone cookies auto refresh failure before publish");
+          });
+        }
+      }
+      if (checkedCookies) {
+        // 只是“预防性刷新”失败，旧 cookies 仍判定可用：照常发布，不把任务挂起。
+        logger.warn({ botAccountId, postId, publishTargetId }, "qzone cookies refresh failed before publish; falling back to existing available cookies");
+        return checkedCookies;
       }
     }
   }
@@ -2106,6 +2718,7 @@ async function resolveCookiesForPublish({
     attemptId,
     tenantId,
     postId,
+    batchId,
     publishTargetId,
     publishTargetName,
     message,
@@ -2122,6 +2735,7 @@ async function ensureSessionChecked(
     cookies: Prisma.JsonValue;
     healthStatus: string;
     healthMessage: string | null;
+    refreshedAt: Date;
   } | null,
   notifier?: PublishingNotifier,
 ) {
@@ -2140,8 +2754,22 @@ async function ensureSessionChecked(
   return checked;
 }
 
-function getAvailableCookies(session: { cookies: Prisma.JsonValue; healthStatus: string } | null) {
+/** 发布前是否需要为一个“看起来可用但很久没刷新”的 cookies 做预防性刷新。 */
+export function shouldRefreshQZoneCookiesBeforePublish(
+  session: { healthStatus: string; refreshedAt: Date } | null,
+  now = Date.now(),
+) {
   if (!session || session.healthStatus !== "available") {
+    return false;
+  }
+  return now - session.refreshedAt.getTime() >= qzoneCookiePreflightRefreshAgeMs;
+}
+
+function getAvailableCookies(session: { cookies: Prisma.JsonValue; healthStatus: string } | null) {
+  // 只有明确判定失效（invalid）才阻断发布；unchecked（尚未验证）的 cookies
+  // 允许直接尝试发布——发布结果本身就是更可靠的登录态检测。
+  // 这样检测接口抖动/限流不会把可用 cookies 误判为失效而把发布任务挂起（网站一直“发布中”）。
+  if (!session || session.healthStatus === "invalid") {
     return null;
   }
   return toCookieRecord(session.cookies);
@@ -2165,6 +2793,7 @@ async function markAttemptWaitingForCookies({
   attemptId,
   tenantId,
   postId,
+  batchId,
   publishTargetId,
   publishTargetName,
   message,
@@ -2175,6 +2804,7 @@ async function markAttemptWaitingForCookies({
   attemptId: string;
   tenantId: string;
   postId: string;
+  batchId: string | null;
   publishTargetId: string;
   publishTargetName: string;
   message: string;
@@ -2182,6 +2812,32 @@ async function markAttemptWaitingForCookies({
   notifier: PublishingNotifier | undefined;
   logger: FastifyBaseLogger;
 }) {
+  // 墙已切到无 Bot 模式时不再进入等待态：waiting_cookies 会把稿件挡在待发布队列外，
+  // 而 halt 守卫只处理 queued/failed/waiting_cookies 的 attempt——
+  // 留在等待态的稿件要等 cookies 恢复才有机会被作废。这里先按当前模式拦下。
+  if ((await readTenantOperateMode(prisma, tenantId)) === "manual") {
+    await prisma.$transaction(async (transaction) => {
+      // 先把当前 attempt 置为终态再收尾：finalize 统计兄弟时排除 attemptId，
+      // 若 attempt 仍是 running，稿件会被退回 approved，但调用方随后的
+      // refreshAttemptPostStatuses 仍看到 running，推导出 publishing 写回——
+      // 稿件从此卡死（队列排除 running、孤儿回收只管零尝试、halt-in-flight 又拒绝 running）。
+      const skipped = await transaction.publishAttempt.updateMany({
+        where: { id: attemptId, status: { in: ["queued", "running", "waiting_cookies"] } },
+        data: { status: "skipped", lastError: manualModeHaltSkipReason, nextRunAt: null },
+      });
+      if (skipped.count === 0) {
+        // 已被并发处理（完成/已作废）：不改任何状态，交给既有流程。
+        return;
+      }
+      await finalizeManualModeHalt(transaction, {
+        attemptId,
+        tenantId,
+        postId,
+        batchId,
+      });
+    });
+    return;
+  }
   await prisma.publishAttempt.update({
     where: {
       id: attemptId,
@@ -2214,19 +2870,20 @@ async function markAttemptWaitingForCookies({
 
 function isQZoneLoginRequiredError(message: string) {
   const normalized = message.toLowerCase();
+  // 注意不要加入过于宽泛的关键字（比如 "uin"）：QZone 的错误信息/字段名里几乎必然出现 uin，
+  // 误判成登录态失效会跳过自动重试、触发协议刷新，刷新失败还会发出虚假的 bot 异常告警。
   return (
     normalized.includes("cookie") ||
-    normalized.includes("cookies") ||
     message.includes("登录") ||
     message.includes("p_skey") ||
     message.includes("skey") ||
-    message.includes("uin") ||
     message.includes("g_tk")
   );
 }
 
 type AggregateAttempt = {
   status: string;
+  lastError?: string | null;
   nextRunAt: Date | null;
   publishTarget: { required: boolean };
 };
@@ -2235,11 +2892,20 @@ type AggregateAttempt = {
  * 纯逻辑：根据一组发布 attempt 推导稿件/批次的聚合状态。
  * 单稿模式 attempts = 该 post 的 attempts；批量模式 attempts = 该 batch 的 attempts。
  */
-export function deriveAggregateStatus(attempts: AggregateAttempt[]): { status: PostStatus; comment: string } | null {
+export function deriveAggregateStatus(rawAttempts: AggregateAttempt[]): { status: PostStatus; comment: string } | null {
+  // “切到无 Bot 模式”造成的中止不算发布完成：
+  // 否则重启恢复/后续刷新会把没发出去的稿件或批次标记成已发布。
+  const attempts = rawAttempts.filter((attempt) => !isManualModeHaltSkip(attempt));
   if (attempts.length === 0) {
     return null;
   }
 
+  // 原始集合里的必需目标数（含被 halt 的）：用于识别「必需目标全被 halt」的空集场景。
+  const rawRequiredCount = rawAttempts.filter((attempt) => attempt.publishTarget.required).length;
+  // 被本次 halt 中止的必需目标：它从未发布成功，不能让其余目标把它抵消成“完成”。
+  const haltedRequiredCount = rawAttempts.filter(
+    (attempt) => isManualModeHaltSkip(attempt) && attempt.publishTarget.required,
+  ).length;
   const requiredAttempts = attempts.filter((attempt) => attempt.publishTarget.required);
   const optionalAttempts = attempts.filter((attempt) => !attempt.publishTarget.required);
   const completedRequiredAttempts = requiredAttempts.filter((attempt) => attempt.status === "succeeded" || attempt.status === "skipped");
@@ -2248,7 +2914,16 @@ export function deriveAggregateStatus(attempts: AggregateAttempt[]): { status: P
   const allRequiredAttemptsCompleted = completedRequiredAttempts.length === requiredAttempts.length;
   const allAttemptsCompleted = completedAttempts.length === attempts.length;
   if (allRequiredAttemptsCompleted && (allAttemptsCompleted || completedRequiredAttempts.length > 0)) {
-    return { status: "published", comment: allAttemptsCompleted ? "所有发布目标已完成" : "必需发布目标已完成" };
+    // 关键防护：必需目标全部被本次 halt 拦下时，`requiredAttempts` 会是空列表，
+    // 上面的完成校验会“空集恒真”地通过——只要还剩一个成功的可选目标就误判 published。
+    // 必需目标一个都没参与发布时，不允许把稿件/批次判成已发布。
+    if (requiredAttempts.length === 0 && rawRequiredCount > 0) {
+      return null;
+    }
+    // 仍有必需目标被 halt 时不能判完成：该目标没有发布过，其余必需目标成功也不等于全部完成。
+    if (haltedRequiredCount === 0) {
+      return { status: "published", comment: allAttemptsCompleted ? "所有发布目标已完成" : "必需发布目标已完成" };
+    }
   }
 
   const hasPendingAttempt = requiredAttempts.some(
@@ -2267,6 +2942,16 @@ export function deriveAggregateStatus(attempts: AggregateAttempt[]): { status: P
     };
   }
 
+  if (haltedRequiredCount > 0) {
+    // 必需目标被 halt、其余目标都已结束：有成功发布就不能退回待发布（会重复发布），
+    // 判 partially_failed 留在管理页，避免误算成 published。
+    return completedAttempts.length > 0
+      ? { status: "partially_failed", comment: "部分必需发布目标因切换到无 Bot 模式中止，请在管理页查看详情" }
+      : null;
+  }
+
+  // 剩余只有可选目标（必需目标全被 halt）：既不能判 published，也不能判 publishing；
+  // 返回 null 让上层保留现状，等待运营者手动处理。
   return null;
 }
 
@@ -2442,20 +3127,22 @@ async function updatePostAggregateStatus(
   if (result.count !== 1) {
     return;
   }
-  await client.postLog.create({
-      data: {
-        tenantId,
-        postId,
-        oldStatus,
-        newStatus,
-        comment,
-      },
-  });
-
   if (newStatus === "published") {
+    await client.postLog.create({
+      data: { tenantId, postId, oldStatus, newStatus, comment },
+    });
     await autoFollowOwnPostOnPublish(postId, tenantId, client).catch(() => undefined);
     return postId;
   }
+  await client.postLog.create({
+    data: {
+      tenantId,
+      postId,
+      oldStatus,
+      newStatus,
+      comment,
+    },
+  });
 }
 
 /**
@@ -2675,7 +3362,7 @@ export function buildQZonePostUrl(uin: string, tid: string) {
   return `https://user.qzone.qq.com/${encodeURIComponent(uin)}/mood/${encodeURIComponent(tid)}`;
 }
 
-export function renderOfficialQqForumThreadTitle(posts: Array<{ postId: number; anonymous?: boolean; authorQq?: string }>) {
+export function renderQqForumThreadTitle(posts: Array<{ postId: number; anonymous?: boolean; authorQq?: string }>) {
   const firstPost = posts[0];
   if (!firstPost) {
     return "稿件";
@@ -2686,28 +3373,32 @@ export function renderOfficialQqForumThreadTitle(posts: Array<{ postId: number; 
   return [`#${firstPost.postId}`, firstPost.anonymous ? null : firstPost.authorQq?.trim()].filter(Boolean).join(" ");
 }
 
-export function renderOfficialQqForumCaption(value: Prisma.JsonValue | null | undefined, post: {
+export function renderQqForumCaption(value: Prisma.JsonValue | null | undefined, post: {
   postId: number;
   text: string;
   anonymous: boolean;
   authorQq: string;
   omitFixedText?: boolean;
+  summary?: string | null;
 }) {
   const template = normalizePublishCaptionTemplate(value);
   const omitFixedText = Boolean(post.omitFixedText);
+  // LLM 极短总结：作为正文主体，置于固定文案之后、链接之前。批量时每条子稿件各自携带。
+  const summary = post.summary?.trim();
   const lines = [
     omitFixedText ? null : template.customText?.trim(),
+    summary ? summary : null,
     ...(template.includeLinks ? extractLinks(post.text) : []),
     omitFixedText ? null : template.suffixText?.trim(),
   ].filter((line): line is string => Boolean(line));
   return lines.join("\n").trim();
 }
 
-export function shouldAppendOfficialQqForumQZoneLink(value: Prisma.JsonValue | null | undefined) {
+export function shouldAppendQqForumQZoneLink(value: Prisma.JsonValue | null | undefined) {
   return normalizePublishCaptionTemplate(value).includeQZoneLink;
 }
 
-export function getOfficialQqForumQZoneLinkBotAccountId(value: Prisma.JsonValue | null | undefined) {
+export function getQqForumQZoneLinkBotAccountId(value: Prisma.JsonValue | null | undefined) {
   return normalizePublishCaptionTemplate(value).qzoneLinkBotAccountId?.trim() || null;
 }
 
@@ -2733,7 +3424,7 @@ async function readPostImageKeys(config: CampuxConfig, tenantId: string, attachm
   return keys;
 }
 
-async function resolveQZonePublicationForOfficialForum(input: { postId: string; batchId: string | null; botAccountId?: string | null }) {
+async function resolveQZonePublicationForQqForum(input: { postId: string; batchId: string | null; botAccountId?: string | null }) {
   const attempts = await prisma.publishAttempt.findMany({
     where: {
       ...(input.batchId ? { batchId: input.batchId } : { postId: input.postId, batchId: null }),
