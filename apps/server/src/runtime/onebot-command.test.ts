@@ -221,24 +221,22 @@ describe("review group ban command parsing", () => {
     expect(parseReviewGroupCommand("＃全部通过")).toEqual({ name: "全部通过", args: "" });
   });
 
-  test("@ 墙号后可以直接一键通过所有待审核稿件", () => {
+  test("@ 墙号后发送「全过」可通过本墙全部待审核稿件", () => {
     for (const text of [
-      "一键通过所有",
-      "，一键通过所有。",
-      "[CQ:at,qq=10000] 一键通过所有",
-      "[CQ:at,qq=10000,name=校园墙], 一键通过全部",
-      "通过所有",
-      "一键全部通过",
+      "全过",
+      "，全过。",
+      "[CQ:at,qq=10000] 全过",
+      "[CQ:at,qq=10000,name=校园墙], 全过",
       "全部通过",
     ]) {
       expect(parseReviewGroupCommand(text, true)).toEqual({ name: "全部通过", args: "" });
     }
-    expect(buildReviewHelp(null)).toContain("@墙号机器人 一键通过所有");
+    expect(buildReviewHelp(null)).toContain("@墙号机器人 全过");
   });
 
-  test("普通聊天、只 @ 墙号、提问或带编号的消息不会一键通过", () => {
-    expect(parseReviewGroupCommand("一键通过所有")).toBeNull();
-    for (const text of ["", "一键通过所有？", "能一键通过所有吗", "一键通过所有 123", "一键通过所有撤回申请", "全部通过 了吗"]) {
+  test("「全过」仅在 @ 墙号且指令完整时触发", () => {
+    expect(parseReviewGroupCommand("全过")).toBeNull();
+    for (const text of ["", "[CQ:at,qq=10000]", "全过？", "全过了吗", "全过 123", "一键通过所有", "全部通过 了吗"]) {
       expect(parseReviewGroupCommand(text, true)).toBeNull();
     }
   });

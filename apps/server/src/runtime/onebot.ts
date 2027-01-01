@@ -554,7 +554,7 @@ export function buildReviewHelp(
     "审核命令：",
     "#帮助 （查看这份说明，直接发「帮助」或 help 也行）",
     "#通过 <稿件id>",
-    "#全部通过 或 @墙号机器人 一键通过所有（通过本墙全部待审核稿件）",
+    "@墙号机器人 全过 或 #全部通过（通过本墙全部待审核稿件）",
     "#审核队列",
     "#拒绝 <理由> <稿件id>",
     "#重发 <稿件id>",
@@ -7330,7 +7330,7 @@ export function parseReviewGroupCommand(input: string, allowBare = false) {
 
   const normalized = normalizeCommandInput(input);
   // 批量操作只接受完整短语，避免把询问或附带编号的消息当成全量审核。
-  if (/^(?:[，,]\s*)?(?:一键)?(?:通过所有|通过全部|全部通过)。?$/.test(normalized)) {
+  if (/^(?:[，,]\s*)?(?:全过|全部通过)。?$/.test(normalized)) {
     return { name: "全部通过", args: "" };
   }
   const lower = normalized.toLowerCase();
