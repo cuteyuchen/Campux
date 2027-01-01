@@ -554,7 +554,7 @@ export function buildReviewHelp(
     "审核命令：",
     "#帮助 （查看这份说明，直接发「帮助」或 help 也行）",
     "#通过 <稿件id>",
-    "#全部通过",
+    "#全部通过 或 @墙号机器人 一键通过所有（通过本墙全部待审核稿件）",
     "#审核队列",
     "#拒绝 <理由> <稿件id>",
     "#重发 <稿件id>",
@@ -1976,12 +1976,12 @@ export class OneBotRuntime {
     }
     return this.inboxConsumer.consume(
       botAccountId,
-      async (event) => {
+      async (event, record) => {
         const messageEvent = event as OneBotMessageEvent;
         if (messageEvent.message_type === "private") {
           await this.handlePrivateMessage(messageEvent);
         } else if (messageEvent.message_type === "group") {
-          await this.handleGroupMessage(messageEvent);
+          await this.handleGroupMessage(messageEvent, record.receivedAt);
         }
       },
       async (record, error) => {
@@ -5286,7 +5286,7 @@ export class OneBotRuntime {
     void this.sendPrivateMessageViaTenantBots(record.tenantId, record.author.qqUin, message);
   }
 
-  private async handleGroupMessage(event: OneBotMessageEvent) {
+  private async handleGroupMessage(event: OneBotMessageEvent, receivedAt: Date) {
     const botQqUin = normalizeId(event.self_id);
     const groupId = normalizeId(event.group_id);
     const operatorQqUin = normalizeId(event.user_id);
@@ -5436,6 +5436,7 @@ export class OneBotRuntime {
           botQqUin,
           groupId,
           operatorQqUin,
+          receivedAt,
         });
         await this.sendGroupMessage(botQqUin, groupId, result.approved === 0 ? "当前没有待审核稿件" : `已全部通过 ${result.approved} 条待审核稿件`);
         await Promise.all(result.approvedPostIds.map((postId) => this.notifyReviewResult(postId, "approved").catch(() => undefined)));
@@ -7208,10 +7209,14 @@ function isMentioningBot(event: OneBotMessageEvent, botQqUin: string) {
   return readMentionedQqUins(event).includes(botQqUin);
 }
 
+// 部分协议端会在 at 段的 QQ 号后附带昵称。
+const cqAtPattern = /\[CQ:at,qq=(\d+)(?:,[^\]]*)?\]/g;
+
 function readMentionedQqUins(event: OneBotMessageEvent) {
   const mentions = new Set<string>();
-  if (typeof event.raw_message === "string") {
-    for (const match of event.raw_message.matchAll(/\[CQ:at,qq=(\d+)\]/g)) {
+  for (const source of [event.raw_message, event.message]) {
+    if (typeof source !== "string") continue;
+    for (const match of source.matchAll(cqAtPattern)) {
       const qqUin = normalizeId(match[1]);
       if (qqUin) {
         mentions.add(qqUin);
@@ -7256,7 +7261,7 @@ function escapeRegex(value: string) {
 }
 
 function normalizeCommandInput(input: string) {
-  return stripReviewCommandCqNoise(input.replace(/\[CQ:at,qq=\d+\]/g, ""));
+  return stripReviewCommandCqNoise(input.replace(cqAtPattern, ""));
 }
 
 export function parseCommand(input: string) {
@@ -7284,7 +7289,6 @@ export function parseCommand(input: string) {
 }
 
 const reviewGroupBareCommandNames = [
-  "全部通过",
   "审核队列",
   "待审核",
   "扫码登录",
@@ -7325,6 +7329,10 @@ export function parseReviewGroupCommand(input: string, allowBare = false) {
   }
 
   const normalized = normalizeCommandInput(input);
+  // 批量操作只接受完整短语，避免把询问或附带编号的消息当成全量审核。
+  if (/^(?:[，,]\s*)?(?:一键)?(?:通过所有|通过全部|全部通过)。?$/.test(normalized)) {
+    return { name: "全部通过", args: "" };
+  }
   const lower = normalized.toLowerCase();
   for (const candidate of reviewGroupBareCommandNames) {
     const compare = candidate.toLowerCase();
@@ -7347,9 +7355,7 @@ export function parseReviewGroupCommand(input: string, allowBare = false) {
  * 「通过！6724」等混排由后续 parseDisplayId / parseRejectArgs 处理。
  */
 export function parseReviewGroupShortCommand(input: string): { name: string; args: string } | null {
-  const withoutAt = stripReviewCommandCqNoise(
-    input.replace(/\[CQ:at,qq=\d+\]/g, ""),
-  );
+  const withoutAt = normalizeCommandInput(input);
   // 长词优先；(?![\p{L}\p{N}_]) 拒绝与后续汉字/字母/数字粘连
   const approve = withoutAt.match(/^(通过|过)(?![\p{L}\p{N}_])([\s\S]*)$/u);
   if (approve) {

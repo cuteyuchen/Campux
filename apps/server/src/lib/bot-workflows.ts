@@ -414,23 +414,27 @@ export async function approveAllPendingPostsViaBot({
   botQqUin,
   groupId,
   operatorQqUin,
+  receivedAt = new Date(),
 }: {
   queue: RuntimeQueue;
   botQqUin: string;
   groupId?: string | null | undefined;
   operatorQqUin: string;
+  receivedAt?: Date;
 }) {
   const bot = await findEnabledBot(botQqUin);
   assertReviewGroup(bot, groupId);
   const { operator } = await requireBotTenantRole(bot.tenantId, operatorQqUin, "reviewer");
-  const pending = await prisma.post.findMany({
+  const candidates = await prisma.post.findMany({
     where: {
       tenantId: bot.tenantId,
       status: "pending_approval",
     },
-    select: { id: true, displayId: true, status: true, publishImmediately: true },
+    select: { id: true, displayId: true, createdAt: true, publishImmediately: true },
     orderBy: { createdAt: "asc" },
   });
+  // 重试时排除命令入箱后新增的稿件。旧 SQLite 库可能混用文本和毫秒时间，统一用 Prisma 读出的日期比较。
+  const pending = candidates.filter((post) => post.createdAt <= receivedAt);
 
   if (pending.length === 0) {
     await markBotSeen(bot.id);

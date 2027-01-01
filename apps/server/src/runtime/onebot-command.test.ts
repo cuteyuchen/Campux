@@ -221,6 +221,28 @@ describe("review group ban command parsing", () => {
     expect(parseReviewGroupCommand("＃全部通过")).toEqual({ name: "全部通过", args: "" });
   });
 
+  test("@ 墙号后可以直接一键通过所有待审核稿件", () => {
+    for (const text of [
+      "一键通过所有",
+      "，一键通过所有。",
+      "[CQ:at,qq=10000] 一键通过所有",
+      "[CQ:at,qq=10000,name=校园墙], 一键通过全部",
+      "通过所有",
+      "一键全部通过",
+      "全部通过",
+    ]) {
+      expect(parseReviewGroupCommand(text, true)).toEqual({ name: "全部通过", args: "" });
+    }
+    expect(buildReviewHelp(null)).toContain("@墙号机器人 一键通过所有");
+  });
+
+  test("普通聊天、只 @ 墙号、提问或带编号的消息不会一键通过", () => {
+    expect(parseReviewGroupCommand("一键通过所有")).toBeNull();
+    for (const text of ["", "一键通过所有？", "能一键通过所有吗", "一键通过所有 123", "一键通过所有撤回申请", "全部通过 了吗"]) {
+      expect(parseReviewGroupCommand(text, true)).toBeNull();
+    }
+  });
+
   test("解析撤回申请处理命令", () => {
     expect(parseReviewGroupCommand("#撤回通过 12")).toEqual({ name: "撤回通过", args: "12" });
     expect(parseReviewGroupCommand("＃撤回拒绝 图片重复 12")).toEqual({ name: "撤回拒绝", args: "图片重复 12" });
